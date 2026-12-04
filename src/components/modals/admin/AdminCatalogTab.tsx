@@ -1,0 +1,767 @@
+import { useMemo, useState } from 'react';
+import Decimal from 'decimal.js';
+import {
+  CheckCircle2,
+  Package,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Store,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
+import type { Discipline } from '../../../types/domain';
+import { cn } from '../../../lib/utils';
+import { formatCurrency } from '../../../lib/math/money';
+import {
+  BASE_COMPONENTS_CATALOG,
+  calculateSupplierNetCost,
+  findBestSupplierForComponent,
+  resolveEffectiveComponentCost,
+  syncSupplierMatrixToMaterialOverrides,
+  type ActiveSupplierSelections,
+  type SupplierCompany,
+  type SupplierPriceMatrix,
+} from '../../../lib/catalog/base-catalog';
+import {
+  LocalAdminSettingsService,
+  type AdminSettings,
+  type LaborRateConfig,
+  type MaterialOverrideConfig,
+} from '../../../services/storage/admin-settings';
+import { DictationInput, NumericInput } from '../../ui/SmartInputs';
+
+interface AdminCatalogTabProps {
+  settings: AdminSettings;
+  adminService: LocalAdminSettingsService;
+  onSettingsUpdated: (updated: AdminSettings, message: string) => void;
+  onApplyToActiveEstimate?: (updated: AdminSettings) => void;
+}
+
+const SUGGESTED_SUPPLIERS = ['Saltoki', 'Sonepar', 'Rexel', 'Obramat'];
+
+const DISCIPLINE_FILTERS: Array<{ id: 'all' | Discipline; label: string }> = [
+  { id: 'all', label: 'Todos' },
+  { id: 'electricidad', label: 'Electricidad' },
+  { id: 'fontaneria', label: 'Fontanería' },
+  { id: 'climatizacion', label: 'Climatización' },
+];
+
+export function AdminCatalogTab({
+  settings,
+  adminService,
+  onSettingsUpdated,
+  onApplyToActiveEstimate,
+}: AdminCatalogTabProps) {
+  const [laborRates, setLaborRates] = useState<LaborRateConfig[]>(
+    settings.laborRates
+  );
+  const [suppliers, setSuppliers] = useState<SupplierCompany[]>(
+    settings.suppliers ?? []
+  );
+  const [matrix, setMatrix] = useState<SupplierPriceMatrix>(
+    settings.supplierPriceMatrix ?? {}
+  );
+  const [activeSelections, setActiveSelections] =
+    useState<ActiveSupplierSelections>(settings.activeSupplierSelections ?? {});
+  const [materialOverrides, setMaterialOverrides] = useState<
+    MaterialOverrideConfig[]
+  >(settings.materialOverrides ?? []);
+
+  // Filtros catálogo
+  const [searchTerm, setSearchTerm] = useState('');
+  const [disciplineFilter, setDisciplineFilter] = useState<'all' | Discipline>(
+    'all'
+  );
+
+  // Añadir nuevo proveedor
+  const [newSupplierName, setNewSupplierName] = useState('');
+
+  // Añadir material personalizado extra (fuera del catálogo base)
+  const [showNewMaterialForm, setShowNewMaterialForm] = useState(false);
+  const [newMatName, setNewMatName] = useState('');
+  const [newMatPvp, setNewMatPvp] = useState(0);
+  const [newMatDiscount, setNewMatDiscount] = useState(0);
+
+  const catalogResourceIds = useMemo(
+    () => new Set(BASE_COMPONENTS_CATALOG.map((c) => c.resourceId)),
+    []
+  );
+
+  const customExtraMaterials = useMemo(
+    () =>
+      materialOverrides.filter((m) => !catalogResourceIds.has(m.resourceId)),
+    [materialOverrides, catalogResourceIds]
+  );
+
+  const filteredCatalog = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return BASE_COMPONENTS_CATALOG.filter((item) => {
+      if (
+        disciplineFilter !== 'all' &&
+        item.discipline !== disciplineFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.code.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+  }, [searchTerm, disciplineFilter]);
+
+  const handleAddSupplier = (rawName: string) => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return;
+    if (
+      suppliers.some(
+        (s) => s.name.trim().toLowerCase() === trimmed.toLowerCase()
+      )
+    ) {
+      return;
+    }
+    const created: SupplierCompany = {
+      id: `sup-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      name: trimmed,
+    };
+    setSuppliers((prev) => [...prev, created]);
+    setNewSupplierName('');
+  };
+
+  const handleRemoveSupplier = (supplierId: string) => {
+    setSuppliers((prev) => prev.filter((s) => s.id !== supplierId));
+    setMatrix((prev) => {
+      const next: SupplierPriceMatrix = {};
+      for (const [resId, row] of Object.entries(prev)) {
+        const rowCopy = { ...row };
+        delete rowCopy[supplierId];
+        next[resId] = rowCopy;
+      }
+      return next;
+    });
+    setActiveSelections((prev) => {
+      const next = { ...prev };
+      for (const [resId, selectedId] of Object.entries(next)) {
+        if (selectedId === supplierId) {
+          next[resId] = 'base';
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleQuoteChange = (
+    resourceId: string,
+    supplierId: string,
+    patch: { pvpPrice?: number; discountPercent?: number }
+  ) => {
+    setMatrix((prev) => {
+      const currentRow = prev[resourceId] ?? {};
+      const currentEntry = currentRow[supplierId] ?? {
+        pvpPrice: 0,
+        discountPercent: 0,
+        netCost: 0,
+      };
+      const nextPvp = patch.pvpPrice ?? currentEntry.pvpPrice;
+      const nextDto = patch.discountPercent ?? currentEntry.discountPercent;
+      const nextNet = calculateSupplierNetCost(nextPvp, nextDto);
+
+      return {
+        ...prev,
+        [resourceId]: {
+          ...currentRow,
+          [supplierId]: {
+            pvpPrice: nextPvp,
+            discountPercent: nextDto,
+            netCost: nextNet,
+          },
+        },
+      };
+    });
+  };
+
+  const buildUpdatedSettings = (): AdminSettings => {
+    const syncedOverrides = syncSupplierMatrixToMaterialOverrides(
+      materialOverrides,
+      suppliers,
+      matrix,
+      activeSelections
+    );
+
+    return {
+      ...settings,
+      laborRates,
+      suppliers,
+      supplierPriceMatrix: matrix,
+      activeSupplierSelections: activeSelections,
+      materialOverrides: syncedOverrides,
+    };
+  };
+
+  const handleSaveAllCatalog = async () => {
+    const updated = buildUpdatedSettings();
+    await adminService.saveAdminSettings(updated);
+    setMaterialOverrides(updated.materialOverrides);
+    onSettingsUpdated(
+      updated,
+      'Catálogo multiproveedor y tarifas de mano de obra guardados.'
+    );
+  };
+
+  const handleApplyToBudget = async () => {
+    const updated = buildUpdatedSettings();
+    await adminService.saveAdminSettings(updated);
+    setMaterialOverrides(updated.materialOverrides);
+    onApplyToActiveEstimate?.(updated);
+    onSettingsUpdated(
+      updated,
+      'Costes netos aplicados al presupuesto activo y escalera REA recalculada.'
+    );
+  };
+
+  return (
+    <div className="space-y-7">
+      {/* 1. TARIFAS DE MANO DE OBRA */}
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h4 className="text-sm font-bold flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-primary" />
+              Coste/Hora por Categoría Profesional (€/h)
+            </h4>
+            <p className="text-xs text-muted-foreground">
+              Se aplica como coste empresa/hora al generar partidas nuevas o recalcular desde Admin.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveAllCatalog}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 shrink-0"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Guardar Tarifas y Catálogo</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {laborRates.map((lr, idx) => (
+            <div
+              key={lr.id}
+              className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-3"
+            >
+              <span className="text-xs font-semibold text-foreground truncate">
+                {lr.role}
+              </span>
+              <div className="w-28 shrink-0">
+                <NumericInput
+                  mode="decimal"
+                  min={10}
+                  max={120}
+                  value={lr.hourlyRate}
+                  onChange={(val) => {
+                    const updated = [...laborRates];
+                    updated[idx] = { ...lr, hourlyRate: val };
+                    setLaborRates(updated);
+                  }}
+                  suffix="€/h"
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 2. CATÁLOGO BASE MULTIPROVEEDOR */}
+      <div className="space-y-4 pt-4 border-t border-border">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h4 className="text-sm font-bold flex items-center gap-2">
+              <Package className="w-4 h-4 text-primary" />
+              Catálogo de Componentes Base y Comparativa por Casa Comercial ({BASE_COMPONENTS_CATALOG.length})
+            </h4>
+            <p className="text-xs text-muted-foreground">
+              Añade tus distribuidores (Saltoki, Sonepar, Rexel, Obramat...), introduce su PVP y % de descuento y elige qué proveedor aplicar al cálculo.
+            </p>
+          </div>
+
+          {onApplyToActiveEstimate && (
+            <button
+              type="button"
+              onClick={handleApplyToBudget}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-500/20 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Aplicar al presupuesto activo</span>
+            </button>
+          )}
+        </div>
+
+        {/* Gestión de Casas Comerciales / Proveedores */}
+        <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <span className="text-xs font-bold flex items-center gap-1.5 text-foreground">
+              <Store className="w-3.5 h-3.5 text-primary" />
+              Casas Comerciales / Proveedores ({suppliers.length})
+            </span>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {SUGGESTED_SUPPLIERS.filter(
+                (name) =>
+                  !suppliers.some(
+                    (s) => s.name.toLowerCase() === name.toLowerCase()
+                  )
+              ).map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => handleAddSupplier(name)}
+                  className="px-2 py-1 rounded-md border border-primary/30 bg-primary/10 text-primary text-[11px] font-semibold hover:bg-primary/20"
+                >
+                  + {name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={newSupplierName}
+              onChange={(e) => setNewSupplierName(e.target.value)}
+              placeholder="Otro distribuidor (ej. Electro Stocks, Salvador Escoda...)"
+              className="flex-1 px-3 py-1.5 rounded-lg border border-border bg-background text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+            <button
+              type="button"
+              disabled={!newSupplierName.trim()}
+              onClick={() => handleAddSupplier(newSupplierName)}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Añadir Casa Comercial</span>
+            </button>
+          </div>
+
+          {suppliers.length > 0 && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {suppliers.map((sup) => (
+                <span
+                  key={sup.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border bg-card text-xs font-semibold"
+                >
+                  <span>{sup.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSupplier(sup.id)}
+                    className="text-muted-foreground hover:text-destructive"
+                    title={`Quitar columna de ${sup.name}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Filtros de búsqueda y disciplina */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar cable, tubo, enchufe, termo, cobre..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-border bg-background text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {DISCIPLINE_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setDisciplineFilter(f.id)}
+                className={cn(
+                  'px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors',
+                  disciplineFilter === f.id
+                    ? 'bg-primary text-primary-foreground border-primary'
+                    : 'bg-card border-border text-muted-foreground hover:text-foreground'
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Tabla Comparativa Multiproveedor */}
+        <div className="overflow-x-auto rounded-xl border border-border max-h-96">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="sticky top-0 z-10 bg-muted border-b border-border">
+              <tr className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                <th className="py-2.5 px-3 font-bold min-w-[210px]">
+                  Componente Base
+                </th>
+                <th className="py-2.5 px-3 font-bold text-right whitespace-nowrap">
+                  Base Mercado
+                </th>
+                {suppliers.map((sup) => (
+                  <th
+                    key={sup.id}
+                    className="py-2.5 px-3 font-bold min-w-[180px] border-l border-border"
+                  >
+                    {sup.name} (PVP / Dto% / Neto)
+                  </th>
+                ))}
+                <th className="py-2.5 px-3 font-bold min-w-[175px] border-l border-border">
+                  Fuente Activa
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border bg-card">
+              {filteredCatalog.map((comp) => {
+                const best = findBestSupplierForComponent(
+                  comp.resourceId,
+                  suppliers,
+                  matrix
+                );
+                const effective = resolveEffectiveComponentCost(
+                  comp,
+                  suppliers,
+                  matrix,
+                  activeSelections
+                );
+                const selectedVal = activeSelections[comp.resourceId] ?? 'base';
+
+                return (
+                  <tr key={comp.resourceId} className="hover:bg-muted/20">
+                    <td className="py-2.5 px-3 align-top">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-muted text-muted-foreground">
+                          {comp.code}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          ({comp.unit})
+                        </span>
+                      </div>
+                      <span className="font-semibold text-foreground block mt-0.5">
+                        {comp.name}
+                      </span>
+                      {comp.notes && (
+                        <span className="text-[10px] text-muted-foreground block">
+                          {comp.notes}
+                        </span>
+                      )}
+                    </td>
+
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-foreground align-top whitespace-nowrap">
+                      {formatCurrency(comp.baseMarketPrice)}
+                    </td>
+
+                    {suppliers.map((sup) => {
+                      const entry = matrix[comp.resourceId]?.[sup.id] ?? {
+                        pvpPrice: 0,
+                        discountPercent: 0,
+                        netCost: 0,
+                      };
+                      const isBest =
+                        best?.supplierId === sup.id && entry.pvpPrice > 0;
+
+                      return (
+                        <td
+                          key={sup.id}
+                          className={cn(
+                            'py-2 px-2.5 border-l border-border align-top space-y-1.5',
+                            isBest && 'bg-emerald-500/10'
+                          )}
+                        >
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div>
+                              <span className="text-[9px] text-muted-foreground block">
+                                PVP €
+                              </span>
+                              <NumericInput
+                                mode="decimal"
+                                min={0}
+                                max={99999}
+                                value={entry.pvpPrice}
+                                onChange={(val) =>
+                                  handleQuoteChange(comp.resourceId, sup.id, {
+                                    pvpPrice: val,
+                                  })
+                                }
+                              />
+                            </div>
+                            <div>
+                              <span className="text-[9px] text-muted-foreground block">
+                                Dto %
+                              </span>
+                              <NumericInput
+                                mode="decimal"
+                                min={0}
+                                max={100}
+                                value={entry.discountPercent}
+                                onChange={(val) =>
+                                  handleQuoteChange(comp.resourceId, sup.id, {
+                                    discountPercent: val,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[11px] font-mono">
+                            <span className="text-muted-foreground">Neto:</span>
+                            <span
+                              className={cn(
+                                'font-bold',
+                                isBest
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : entry.pvpPrice > 0
+                                  ? 'text-foreground'
+                                  : 'text-muted-foreground'
+                              )}
+                            >
+                              {entry.pvpPrice > 0
+                                ? formatCurrency(entry.netCost)
+                                : '-'}
+                              {isBest && ' ★'}
+                            </span>
+                          </div>
+                        </td>
+                      );
+                    })}
+
+                    <td className="py-2.5 px-3 border-l border-border align-top space-y-1">
+                      <select
+                        value={selectedVal}
+                        onChange={(e) =>
+                          setActiveSelections((prev) => ({
+                            ...prev,
+                            [comp.resourceId]: e.target.value,
+                          }))
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg border border-border bg-background text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-ring"
+                      >
+                        <option value="base">
+                          Base Mercado ({formatCurrency(comp.baseMarketPrice)})
+                        </option>
+                        {suppliers.map((sup) => {
+                          const q = matrix[comp.resourceId]?.[sup.id];
+                          const disabled = !q || q.pvpPrice <= 0;
+                          return (
+                            <option
+                              key={sup.id}
+                              value={sup.id}
+                              disabled={disabled}
+                            >
+                              {sup.name}
+                              {q && q.pvpPrice > 0
+                                ? ` (${formatCurrency(q.netCost)})`
+                                : ' (sin precio)'}
+                            </option>
+                          );
+                        })}
+                      </select>
+
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted-foreground">Aplicado:</span>
+                        <span className="font-mono font-bold text-primary flex items-center gap-1">
+                          {effective.sourceType === 'supplier' && (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                          )}
+                          {formatCurrency(effective.netCost)}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* 3. MATERIALES PERSONALIZADOS ADICIONALES */}
+      <div className="space-y-3 pt-4 border-t border-border">
+        <div className="flex items-center justify-between">
+          <div>
+            <h4 className="text-sm font-bold">
+              Materiales Personalizados Extra (PVP y Descuento)
+            </h4>
+            <p className="text-xs text-muted-foreground">
+              Referencias adicionales fuera del catálogo estándar.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowNewMaterialForm(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-primary/30 bg-primary/10 text-primary text-xs font-semibold hover:bg-primary/20"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Añadir Material</span>
+          </button>
+        </div>
+
+        {showNewMaterialForm && (
+          <div className="p-4 rounded-xl border border-primary/30 bg-primary/5 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-primary">
+                Nuevo Material Personalizado
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNewMaterialForm(false);
+                  setNewMatName('');
+                  setNewMatPvp(0);
+                  setNewMatDiscount(0);
+                }}
+                className="text-xs text-muted-foreground hover:text-foreground"
+              >
+                Cancelar
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+              <div className="sm:col-span-2">
+                <label className="text-[11px] font-semibold block mb-1">
+                  Nombre / Referencia:
+                </label>
+                <DictationInput
+                  value={newMatName}
+                  onChange={setNewMatName}
+                  placeholder="ej. Magnetotérmico curva C 25A"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold block mb-1">
+                  PVP Tarifa (€):
+                </label>
+                <NumericInput
+                  mode="decimal"
+                  min={0}
+                  max={99999}
+                  value={newMatPvp}
+                  onChange={setNewMatPvp}
+                  suffix="€"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold block mb-1">
+                  Descuento (%):
+                </label>
+                <NumericInput
+                  mode="decimal"
+                  min={0}
+                  max={99.99}
+                  value={newMatDiscount}
+                  onChange={setNewMatDiscount}
+                  suffix="%"
+                />
+              </div>
+            </div>
+            {newMatPvp > 0 && (
+              <p className="text-[11px] font-mono text-primary font-bold">
+                Coste Neto:{' '}
+                {new Decimal(newMatPvp)
+                  .times(new Decimal(1).minus(new Decimal(newMatDiscount).div(100)))
+                  .toDecimalPlaces(2)
+                  .toFixed(2)}{' '}
+                €
+              </p>
+            )}
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                disabled={!newMatName.trim() || newMatPvp <= 0}
+                onClick={async () => {
+                  const netCost = calculateSupplierNetCost(
+                    newMatPvp,
+                    newMatDiscount
+                  );
+                  const newMat: MaterialOverrideConfig = {
+                    id: `mat-${Date.now()}`,
+                    resourceId: `res-custom-${Date.now()}`,
+                    name: newMatName.trim(),
+                    pvpPrice: newMatPvp,
+                    discountPercent: newMatDiscount,
+                    netCost,
+                  };
+                  const updatedMats = [...materialOverrides, newMat];
+                  setMaterialOverrides(updatedMats);
+                  const updated: AdminSettings = {
+                    ...settings,
+                    laborRates,
+                    suppliers,
+                    supplierPriceMatrix: matrix,
+                    activeSupplierSelections: activeSelections,
+                    materialOverrides: updatedMats,
+                  };
+                  await adminService.saveAdminSettings(updated);
+                  setShowNewMaterialForm(false);
+                  setNewMatName('');
+                  setNewMatPvp(0);
+                  setNewMatDiscount(0);
+                  onSettingsUpdated(
+                    updated,
+                    `Material "${newMat.name}" añadido.`
+                  );
+                }}
+                className="px-4 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold disabled:opacity-50"
+              >
+                Guardar Material
+              </button>
+            </div>
+          </div>
+        )}
+
+        {customExtraMaterials.length > 0 && (
+          <div className="max-h-48 overflow-y-auto space-y-2">
+            {customExtraMaterials.map((mat) => (
+              <div
+                key={mat.id}
+                className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <span className="text-xs font-semibold text-foreground block truncate">
+                    {mat.name}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground font-mono">
+                    PVP: {mat.pvpPrice.toFixed(2)} € • Dto:{' '}
+                    {mat.discountPercent.toFixed(1)}% •{' '}
+                    <span className="text-primary font-bold">
+                      Neto: {mat.netCost.toFixed(2)} €
+                    </span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const updatedMats = materialOverrides.filter(
+                      (m) => m.id !== mat.id
+                    );
+                    setMaterialOverrides(updatedMats);
+                    const updated: AdminSettings = {
+                      ...settings,
+                      materialOverrides: updatedMats,
+                    };
+                    await adminService.saveAdminSettings(updated);
+                    onSettingsUpdated(updated, 'Material eliminado.');
+                  }}
+                  className="p-1 rounded text-muted-foreground hover:text-destructive shrink-0"
+                  title="Eliminar material"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
