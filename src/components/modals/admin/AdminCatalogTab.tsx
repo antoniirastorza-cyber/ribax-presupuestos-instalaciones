@@ -46,6 +46,7 @@ const DISCIPLINE_FILTERS: Array<{ id: 'all' | Discipline; label: string }> = [
   { id: 'electricidad', label: 'Electricidad' },
   { id: 'fontaneria', label: 'Fontanería' },
   { id: 'climatizacion', label: 'Climatización' },
+  { id: 'general', label: 'Maquinaria / Otros' },
 ];
 
 export function AdminCatalogTab({
@@ -94,6 +95,20 @@ export function AdminCatalogTab({
       materialOverrides.filter((m) => !catalogResourceIds.has(m.resourceId)),
     [materialOverrides, catalogResourceIds]
   );
+
+  const catalogCounts = useMemo(() => {
+    const counts: Record<'all' | Discipline, number> = {
+      all: BASE_COMPONENTS_CATALOG.length,
+      electricidad: 0,
+      fontaneria: 0,
+      climatizacion: 0,
+      general: 0,
+    };
+    for (const item of BASE_COMPONENTS_CATALOG) {
+      counts[item.discipline] = (counts[item.discipline] ?? 0) + 1;
+    }
+    return counts;
+  }, []);
 
   const filteredCatalog = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -368,40 +383,52 @@ export function AdminCatalogTab({
         </div>
 
         {/* Filtros de búsqueda y disciplina */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="relative flex-1">
-            <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar cable, tubo, enchufe, termo, cobre..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-border bg-background text-xs focus:outline-none focus:ring-2 focus:ring-ring"
-            />
+        <div className="space-y-2">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar cable, enchufe, caldera, multicapa, PVC, split, aerotermia..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-border bg-background text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {DISCIPLINE_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setDisciplineFilter(f.id)}
+                  className={cn(
+                    'px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap',
+                    disciplineFilter === f.id
+                      ? 'bg-primary text-primary-foreground border-primary'
+                      : 'bg-card border-border text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {f.label} ({catalogCounts[f.id]})
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {DISCIPLINE_FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setDisciplineFilter(f.id)}
-                className={cn(
-                  'px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors',
-                  disciplineFilter === f.id
-                    ? 'bg-primary text-primary-foreground border-primary'
-                    : 'bg-card border-border text-muted-foreground hover:text-foreground'
-                )}
-              >
-                {f.label}
-              </button>
-            ))}
+
+          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+            <span>
+              Mostrando <strong className="text-foreground">{filteredCatalog.length}</strong> de{' '}
+              <strong className="text-foreground">{catalogCounts.all}</strong> componentes base
+            </span>
+            {suppliers.length > 1 && (
+              <span>Desliza horizontalmente la tabla para comparar todas las casas comerciales</span>
+            )}
           </div>
         </div>
 
         {/* Tabla Comparativa Multiproveedor */}
-        <div className="overflow-x-auto rounded-xl border border-border max-h-96">
+        <div className="overflow-auto rounded-xl border border-border max-h-[58vh] min-h-[380px]">
           <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 z-10 bg-muted border-b border-border">
+            <thead className="sticky top-0 z-10 bg-muted border-b border-border shadow-2xs">
               <tr className="text-[10px] uppercase tracking-wider text-muted-foreground">
                 <th className="py-2.5 px-3 font-bold min-w-[210px]">
                   Componente Base

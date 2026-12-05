@@ -12,14 +12,16 @@ import {
   Layers,
   Lock,
   ShieldAlert,
+  Sparkles,
   TrendingUp,
   Upload,
   UserCheck,
   X,
 } from 'lucide-react';
-import type { Estimate } from '../../types/domain';
+import type { Estimate, FinancialScenarioId } from '../../types/domain';
 import { cn } from '../../lib/utils';
 import { formatCurrency } from '../../lib/math/money';
+import { calculateFinancialScenarios } from '../../lib/math/pricing-ladder';
 import { runTechnicalAudit } from '../../lib/audit/technical-audit';
 import {
   LocalAdminSettingsService,
@@ -135,13 +137,37 @@ export function Step5PdfExport({
     [auditReport.findings]
   );
 
+  // Escenario seleccionado para emisión en Paso 5 (null = sigue al escenario activo del presupuesto)
+  const [scenarioOverrideState, setScenarioOverrideState] =
+    useState<FinancialScenarioId | null>(null);
+
+  const contingencyPct = estimate.financials.contingencyPct ?? 0;
+  const selectedScenario: FinancialScenarioId =
+    contingencyPct <= 0
+      ? 'base'
+      : scenarioOverrideState ??
+        estimate.financials.activeScenario ??
+        'with_contingency';
+
+  const scenarioComparison = useMemo(
+    () => calculateFinancialScenarios(estimate),
+    [estimate]
+  );
+
   const clientOptions: ClientPdfOptions = useMemo(
     () => ({
       groupBy: clientGrouping,
       priceDetail: clientPriceDetail,
       includeDraftWatermark: !auditReport.isReadyForPdf,
+      scenarioOverride: contingencyPct > 0 ? selectedScenario : undefined,
     }),
-    [clientGrouping, clientPriceDetail, auditReport.isReadyForPdf]
+    [
+      clientGrouping,
+      clientPriceDetail,
+      auditReport.isReadyForPdf,
+      contingencyPct,
+      selectedScenario,
+    ]
   );
 
   // Modelos preparados en tiempo real para resúmenes exactos en tarjetas
@@ -152,8 +178,11 @@ export function Step5PdfExport({
   );
 
   const internalPreviewData = useMemo(
-    () => buildInternalStudyPdfData(estimate, adminSettings, auditReport),
-    [estimate, adminSettings, auditReport]
+    () =>
+      buildInternalStudyPdfData(estimate, adminSettings, auditReport, {
+        scenarioOverride: contingencyPct > 0 ? selectedScenario : undefined,
+      }),
+    [estimate, adminSettings, auditReport, contingencyPct, selectedScenario]
   );
 
   const workOrderPreviewData = useMemo(
@@ -170,18 +199,74 @@ export function Step5PdfExport({
   };
 
   const buildPdfByKind = (kind: PdfDocumentKind): GeneratedPdfResult => {
+    const suffixTag =
+      contingencyPct > 0
+        ? selectedScenario === 'with_contingency'
+          ? `Imprevistos_${String(contingencyPct).replace('.', '_')}pct`
+          : 'Escenario_Base'
+        : undefined;
+
     if (kind === 'client') {
       return generateClientEstimatePdf(
         estimate,
-        clientOptions,
+        {
+          ...clientOptions,
+          filenameSuffix: suffixTag ? `Cliente_${suffixTag}` : undefined,
+        },
         adminSettings,
         auditReport
       );
     }
     if (kind === 'internal') {
-      return generateInternalStudyPdf(estimate, adminSettings, auditReport);
+      return generateInternalStudyPdf(estimate, adminSettings, auditReport, {
+        scenarioOverride: contingencyPct > 0 ? selectedScenario : undefined,
+        filenameSuffix: suffixTag ? `Estudio_Interno_${suffixTag}` : undefined,
+      });
     }
     return generateWorkOrderPdf(estimate, auditReport);
+  };
+
+  const handleDownloadBothScenarios = () => {
+    if (!canEmit || contingencyPct <= 0) return;
+    setBusyKind('client');
+    setPdfFeedback(null);
+    try {
+      const pctSlug = String(contingencyPct).replace('.', '_');
+      const baseRes = generateClientEstimatePdf(
+        estimate,
+        {
+          ...clientOptions,
+          scenarioOverride: 'base',
+          filenameSuffix: 'Cliente_Escenario_Base',
+        },
+        adminSettings,
+        auditReport
+      );
+      const contRes = generateClientEstimatePdf(
+        estimate,
+        {
+          ...clientOptions,
+          scenarioOverride: 'with_contingency',
+          filenameSuffix: `Cliente_Imprevistos_${pctSlug}pct`,
+        },
+        adminSettings,
+        auditReport
+      );
+      downloadPdfResult(baseRes);
+      downloadPdfResult(contRes);
+      setPdfFeedback({
+        type: 'success',
+        text: `Descargados ambos escenarios Cliente: "${baseRes.filename}" y "${contRes.filename}".`,
+      });
+    } catch (err) {
+      console.error('Error al descargar ambos escenarios:', err);
+      setPdfFeedback({
+        type: 'error',
+        text: 'Error al generar los dos escenarios PDF.',
+      });
+    } finally {
+      setBusyKind(null);
+    }
   };
 
   const handlePreviewPdf = (kind: PdfDocumentKind) => {
@@ -423,6 +508,78 @@ export function Step5PdfExport({
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {/* SELECTOR DE ESCENARIO Y MODO SOLO MANO DE OBRA */}
+      {(contingencyPct > 0 || clientPreviewData.isLaborOnlyMode) && (
+        <section className="bg-card border border-border rounded-xl p-4 sm:p-5 shadow-xs space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Sparkles className="w-4 h-4 text-primary" />
+                <h2 className="text-sm font-bold text-foreground">
+                  Opciones de Emisión Activas
+                </h2>
+                {clientPreviewData.isLaborOnlyMode && (
+                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+                    Modalidad: Solo Mano de Obra
+                  </span>
+                )}
+              </div>
+              {contingencyPct > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  Elige si quieres emitir los PDFs con el <strong>Escenario Base (0%)</strong> o con el <strong>{formatNumberEs(contingencyPct)}% de Imprevistos</strong>, o descarga ambas ofertas para el cliente.
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Los documentos Cliente y Estudio Interno reflejan explícitamente la modalidad Solo Mano de Obra (materiales aportados por cliente/contrata).
+                </p>
+              )}
+            </div>
+
+            {contingencyPct > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="inline-flex p-1 rounded-xl bg-muted/50 border border-border text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setScenarioOverrideState('base')}
+                    className={cn(
+                      'px-3 py-1.5 rounded-lg font-semibold transition-colors',
+                      selectedScenario === 'base'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    Base: {formatCurrency(scenarioComparison.base.netTaxBase)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScenarioOverrideState('with_contingency')}
+                    className={cn(
+                      'px-3 py-1.5 rounded-lg font-semibold transition-colors',
+                      selectedScenario === 'with_contingency'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    +{formatNumberEs(contingencyPct)}% Imp.:{' '}
+                    {formatCurrency(scenarioComparison.withContingency.netTaxBase)}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!canEmit || busyKind !== null}
+                  onClick={handleDownloadBothScenarios}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-primary/40 bg-primary/10 hover:bg-primary/20 text-primary text-xs font-bold disabled:opacity-50 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Descargar ambos escenarios (Cliente)</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
       )}
 
       {/* 3 TARJETAS DE EMISIÓN DE PDF */}

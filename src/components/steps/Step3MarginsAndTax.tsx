@@ -21,6 +21,7 @@ import type { Estimate, VatRegimeType } from '../../types/domain';
 import { cn } from '../../lib/utils';
 import { formatCurrency, roundMoney, toDecimal } from '../../lib/math/money';
 import {
+  calculateFinancialScenarios,
   calculatePricingLadder,
   extractEstimateCostBreakdown,
   calculateChapterProfitability,
@@ -112,6 +113,10 @@ export function Step3MarginsAndTax({
     estimate.financials.aeatIsNaturalPersonOrCommunity ?? true;
   const isDwellingOverTwoYears = estimate.financials.aeatDwellingOverTwoYears ?? true;
   const commercialDiscountPct = estimate.financials.commercialDiscountPercentage ?? 0;
+  const contingencyPct = estimate.financials.contingencyPct ?? 0;
+  const activeScenario =
+    estimate.financials.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
+  const laborOnlyMode = Boolean(estimate.financials.laborOnlyMode);
 
   // 2. Live financial ladder synchronized with chapters & persisted parameters
   const liveFinancials = useMemo(
@@ -123,6 +128,9 @@ export function Step3MarginsAndTax({
         laborHoursTotal: costBreakdown.laborHoursTotal,
         machineryCostTotal: costBreakdown.machineryCostTotal,
         indirectCostPercentage: estimate.financials.indirectCostPercentage,
+        contingencyPct,
+        activeScenario,
+        laborOnlyMode,
         overheadPercentage: estimate.financials.overheadPercentage,
         industrialProfitPercentage: estimate.financials.industrialProfitPercentage,
         commercialDiscountPercentage: commercialDiscountPct,
@@ -139,9 +147,18 @@ export function Step3MarginsAndTax({
       estimate.financials.vatType,
       estimate.financials.clientSuppliedMaterials,
       commercialDiscountPct,
+      contingencyPct,
+      activeScenario,
+      laborOnlyMode,
       isNaturalPersonOrCommunity,
       isDwellingOverTwoYears,
     ]
+  );
+
+  // 2b. Live Base vs With-Contingency scenario comparison
+  const scenarioComparison = useMemo(
+    () => calculateFinancialScenarios(estimate),
+    [estimate]
   );
 
   // 3. Live AEAT 40% eligibility evaluation
@@ -225,6 +242,9 @@ export function Step3MarginsAndTax({
   const netProfitOnSalePct = liveFinancials.netProfitOnSalePercentage ?? 0;
   const netProfitOnCostPct = liveFinancials.netProfitOnCostPercentage ?? 0;
   const executionCost = liveFinancials.executionCost ?? 0;
+  const contingencyAmount = liveFinancials.contingencyAmount ?? 0;
+  const executionWithContingency =
+    liveFinancials.executionCostWithContingency ?? executionCost;
   const grossSaleSubtotal = liveFinancials.grossSaleSubtotal ?? 0;
   const commercialDiscountAmount = liveFinancials.commercialDiscountAmount ?? 0;
 
@@ -344,11 +364,18 @@ export function Step3MarginsAndTax({
         {/* ── BLOQUE 1: ESCALERA FINANCIERA REA Y MÁRGENES COMERCIALES (7 COLS) ── */}
         <section className="xl:col-span-7 bg-card border border-border rounded-xl p-5 sm:p-6 shadow-xs space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-border">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <TrendingUp className="w-5 h-5 text-primary" />
               <h2 className="text-base font-bold">
                 1. Escalera Financiera REA y Márgenes Comerciales
               </h2>
+              {(laborOnlyMode ||
+                (liveFinancials.clientSuppliedMaterials &&
+                  costBreakdown.materialCostTotal === 0)) && (
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+                  Solo Mano de Obra
+                </span>
+              )}
             </div>
             <span className="text-xs text-muted-foreground font-mono">
               Precisión Decimal.js
@@ -574,6 +601,80 @@ export function Step3MarginsAndTax({
                   {formatCurrency(executionCost)}
                 </span>
               </div>
+
+              {/* Fila 3b: Imprevistos de Obra (%) */}
+              <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <label
+                      htmlFor="contingency-percentage"
+                      className="font-semibold text-foreground"
+                    >
+                      + Imprevistos de Obra (%)
+                    </label>
+                    <ConceptHelpPopover conceptKey="imprevistos_escenarios" />
+                    {contingencyPct > 0 && activeScenario === 'base' && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
+                        Escenario Base activo (0% aplicado)
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-xs text-muted-foreground block">
+                    Reserva técnica sobre (CD + CI) para comparador Base vs. Con Imprevistos
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {[0, 3, 6, 10].map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => updateFinancials({ contingencyPct: val })}
+                        className={cn(
+                          'px-2 py-0.5 rounded text-[11px] font-mono border transition-colors',
+                          contingencyPct === val
+                            ? 'bg-primary text-primary-foreground border-primary'
+                            : 'bg-muted/40 border-border text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {val}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="w-28">
+                    <NumericInput
+                      id="contingency-percentage"
+                      mode="decimal"
+                      min={0}
+                      max={50}
+                      value={contingencyPct}
+                      onChange={(val) => updateFinancials({ contingencyPct: val })}
+                      suffix="%"
+                    />
+                  </div>
+                  <span
+                    className={cn(
+                      'font-mono font-semibold w-28 text-right',
+                      contingencyAmount > 0
+                        ? 'text-sky-600 dark:text-sky-400'
+                        : 'text-muted-foreground'
+                    )}
+                  >
+                    +{formatCurrency(contingencyAmount)}
+                  </span>
+                </div>
+              </div>
+
+              {contingencyAmount > 0 && (
+                <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-sky-500/5">
+                  <span className="text-xs font-bold uppercase tracking-wider text-sky-800 dark:text-sky-300">
+                    = Ejecución Ajustada con Imprevistos (CD + CI + {formatPct(contingencyPct)})
+                  </span>
+                  <span className="font-mono font-bold text-foreground">
+                    {formatCurrency(executionWithContingency)}
+                  </span>
+                </div>
+              )}
 
               {/* Fila 4: GG % */}
               <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card">
@@ -841,6 +942,161 @@ export function Step3MarginsAndTax({
               </span>
             </div>
           )}
+
+          {/* Comparador de Escenarios: Base vs. Con % de Imprevistos */}
+          <div className="p-4 rounded-xl border border-border bg-muted/15 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-primary shrink-0" />
+                <h3 className="text-xs sm:text-sm font-bold text-foreground">
+                  Comparador de Escenarios (Base vs. Con Imprevistos)
+                </h3>
+                <ConceptHelpPopover conceptKey="imprevistos_escenarios" />
+              </div>
+              {contingencyPct > 0 && (
+                <span className="text-[11px] font-mono font-semibold text-primary">
+                  Diferencia Base Imponible: +{formatCurrency(scenarioComparison.deltaNetTaxBase)} (+{formatPct(scenarioComparison.deltaPctOnBase)})
+                </span>
+              )}
+            </div>
+
+            {contingencyPct <= 0 ? (
+              <p className="text-xs text-muted-foreground">
+                Configura un porcentaje de <strong>Imprevistos de Obra</strong> superior a 0% (por ejemplo, <strong>6%</strong>) para comparar al instante la oferta Base frente al escenario protegido con colchón de imprevistos y elegir cuál emitir en PDF.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {/* Tarjeta Escenario Base */}
+                <div
+                  className={cn(
+                    'p-3.5 rounded-xl border space-y-2.5 transition-all',
+                    activeScenario === 'base'
+                      ? 'border-primary bg-primary/10 ring-1 ring-primary'
+                      : 'border-border bg-card'
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-foreground">
+                      Escenario Base (0% Imprevistos)
+                    </span>
+                    {activeScenario === 'base' && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-primary text-primary-foreground font-bold">
+                        Activo
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Base Imponible:</span>
+                      <span className="font-mono font-bold text-foreground">
+                        {formatCurrency(scenarioComparison.base.netTaxBase)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Beneficio Neto Real:</span>
+                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                        {formatCurrency(scenarioComparison.base.netProfitAmount ?? 0)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between pt-1 border-t border-border">
+                      <span className="font-semibold text-foreground">Total con IVA:</span>
+                      <span className="font-mono font-extrabold text-foreground">
+                        {formatCurrency(scenarioComparison.base.totalWithTax)}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={activeScenario === 'base'}
+                    onClick={() => updateFinancials({ activeScenario: 'base' })}
+                    className={cn(
+                      'w-full py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors',
+                      activeScenario === 'base'
+                        ? 'bg-primary/20 text-primary cursor-default'
+                        : 'border border-border bg-background hover:bg-muted text-foreground'
+                    )}
+                  >
+                    {activeScenario === 'base'
+                      ? 'Escenario Base seleccionado'
+                      : 'Activar Escenario Base'}
+                  </button>
+                </div>
+
+                {/* Tarjeta Escenario con Imprevistos */}
+                <div
+                  className={cn(
+                    'p-3.5 rounded-xl border space-y-2.5 transition-all',
+                    activeScenario === 'with_contingency'
+                      ? 'border-primary bg-primary/10 ring-1 ring-primary'
+                      : 'border-border bg-card'
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-foreground">
+                      Con {formatPct(contingencyPct)} Imprevistos
+                    </span>
+                    {activeScenario === 'with_contingency' && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-primary text-primary-foreground font-bold">
+                        Activo
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Reserva Imprevistos:</span>
+                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        +{formatCurrency(scenarioComparison.deltaContingencyAmount)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Base Imponible:</span>
+                      <span className="font-mono font-bold text-primary">
+                        {formatCurrency(scenarioComparison.withContingency.netTaxBase)}{' '}
+                        <span className="text-[10px]">
+                          (+{formatCurrency(scenarioComparison.deltaNetTaxBase)})
+                        </span>
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Beneficio Neto Real:</span>
+                      <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                        {formatCurrency(
+                          scenarioComparison.withContingency.netProfitAmount ?? 0
+                        )}{' '}
+                        <span className="text-[10px]">
+                          (+{formatCurrency(scenarioComparison.deltaNetProfit)})
+                        </span>
+                      </span>
+                    </div>
+                    <div className="flex justify-between pt-1 border-t border-border">
+                      <span className="font-semibold text-foreground">Total con IVA:</span>
+                      <span className="font-mono font-extrabold text-primary">
+                        {formatCurrency(scenarioComparison.withContingency.totalWithTax)}{' '}
+                        <span className="text-[10px]">
+                          (+{formatCurrency(scenarioComparison.deltaTotalWithTax)})
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={activeScenario === 'with_contingency'}
+                    onClick={() => updateFinancials({ activeScenario: 'with_contingency' })}
+                    className={cn(
+                      'w-full py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors',
+                      activeScenario === 'with_contingency'
+                        ? 'bg-primary/20 text-primary cursor-default'
+                        : 'border border-border bg-background hover:bg-muted text-foreground'
+                    )}
+                  >
+                    {activeScenario === 'with_contingency'
+                      ? 'Escenario con Imprevistos seleccionado'
+                      : `Activar Escenario +${formatPct(contingencyPct)}`}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </section>
 
         {/* ── BLOQUE 2: EVALUADOR FISCAL AEAT — REGLA DEL 40% Y RÉGIMEN IVA (5 COLS) ── */}

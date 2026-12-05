@@ -31,6 +31,7 @@ import {
   calculateHvacCapacity,
   estimateCableMeters,
   estimatePipeMeters,
+  getDefaultPresetForDiscipline,
   recommendLightingByArea,
 } from '../../lib/configurator/room-generator';
 import type { BuildingLocation } from '../../lib/configurator/building-structure';
@@ -65,30 +66,55 @@ export function RoomConfiguratorModal({
   locations = [],
   onAddItems,
 }: RoomConfiguratorModalProps) {
-  const [profile, setProfile] = useState<RoomProfile>('vivienda');
+  const [generalDisciplineTab, setGeneralDisciplineTab] = useState<
+    'electricidad' | 'fontaneria' | 'climatizacion'
+  >('electricidad');
+  const effectiveDiscipline: 'electricidad' | 'fontaneria' | 'climatizacion' =
+    chapterDiscipline === 'general' ? generalDisciplineTab : chapterDiscipline;
+
+  const initialPreset = getDefaultPresetForDiscipline(
+    chapterDiscipline === 'general' ? 'electricidad' : chapterDiscipline,
+    ROOM_PRESETS
+  );
+  const initialTotalCableM = initialPreset.defaultElectrical.metersCableRun;
+  const initialC1CableM = Math.round(initialTotalCableM * 0.35);
+
+  const [profile, setProfile] = useState<RoomProfile>(initialPreset.profile);
   const [allPresets, setAllPresets] = useState<RoomPreset[]>(ROOM_PRESETS);
   const [adminSettingsCache, setAdminSettingsCache] = useState<AdminSettings | null>(null);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>('viv-salon');
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(initialPreset.id);
   const [selectedLocationId, setSelectedLocationId] = useState<string>(locations[0]?.id || '');
-  const [zoneName, setZoneName] = useState('Salón-Comedor');
-  const [isWetZone, setIsWetZone] = useState(false);
+  const [zoneName, setZoneName] = useState(initialPreset.name);
+  const [isWetZone, setIsWetZone] = useState(initialPreset.isWetZone);
 
   // Electrical configuration state
-  const [simpleSockets, setSimpleSockets] = useState(4);
-  const [simpleSocketsIp44, setSimpleSocketsIp44] = useState(false);
-  const [doubleSockets, setDoubleSockets] = useState(2);
-  const [doubleSocketsIp44, setDoubleSocketsIp44] = useState(false);
+  const [simpleSockets, setSimpleSockets] = useState(
+    initialPreset.defaultElectrical.simpleSockets
+  );
+  const [simpleSocketsIp44, setSimpleSocketsIp44] = useState(initialPreset.isWetZone);
+  const [doubleSockets, setDoubleSockets] = useState(
+    initialPreset.defaultElectrical.doubleSockets
+  );
+  const [doubleSocketsIp44, setDoubleSocketsIp44] = useState(initialPreset.isWetZone);
   const [tripleSockets, setTripleSockets] = useState(0);
-  const [tripleSocketsIp44, setTripleSocketsIp44] = useState(false);
+  const [tripleSocketsIp44, setTripleSocketsIp44] = useState(initialPreset.isWetZone);
   const [quadSockets, setQuadSockets] = useState(0);
-  const [quadSocketsIp44, setQuadSocketsIp44] = useState(false);
-  const [lightPoints, setLightPoints] = useState(2);
-  const [switchesPerLightPoint, setSwitchesPerLightPoint] = useState(2); // 1 = simple, 2 = conmutado, 3 = cruzamiento
-  const [isStaircaseTimer, setIsStaircaseTimer] = useState(false);
+  const [quadSocketsIp44, setQuadSocketsIp44] = useState(initialPreset.isWetZone);
+  const [lightPoints, setLightPoints] = useState(
+    initialPreset.defaultElectrical.lightPoints
+  );
+  const [switchesPerLightPoint, setSwitchesPerLightPoint] = useState(
+    initialPreset.defaultElectrical.switchesPerLightPoint
+  ); // 1 = simple, 2 = conmutado, 3 = cruzamiento
+  const [isStaircaseTimer, setIsStaircaseTimer] = useState(
+    initialPreset.id === 'com-escalera'
+  );
   const [doubleSwitches, setDoubleSwitches] = useState(0);
   const [extraSwitches, setExtraSwitches] = useState(0);
-  const [lightingCableMeters, setLightingCableMeters] = useState(9);
-  const [powerCableMeters, setPowerCableMeters] = useState(16);
+  const [lightingCableMeters, setLightingCableMeters] = useState(initialC1CableM);
+  const [powerCableMeters, setPowerCableMeters] = useState(
+    Math.max(0, initialTotalCableM - initialC1CableM)
+  );
   const [powerCableSection, setPowerCableSection] = useState<PowerCableSection>('2.5');
   const [wiringMode, setWiringMode] = useState<WiringMode>('tubo_unipolar');
   const [junctionBoxes, setJunctionBoxes] = useState(1);
@@ -99,19 +125,29 @@ export function RoomConfiguratorModal({
   const [mechanismGama, setMechanismGama] = useState<MechanismGama>('media');
 
   // Plumbing configuration state
-  const [waterPointsColdHot, setWaterPointsColdHot] = useState(0);
-  const [waterPointsColdOnly, setWaterPointsColdOnly] = useState(0);
-  const [drainPoints, setDrainPoints] = useState(0);
-  const [stopValves, setStopValves] = useState(0);
-  const [metersPipeRun, setMetersPipeRun] = useState(0);
+  const [waterPointsColdHot, setWaterPointsColdHot] = useState(
+    initialPreset.defaultPlumbing.waterPointsColdHot
+  );
+  const [waterPointsColdOnly, setWaterPointsColdOnly] = useState(
+    initialPreset.defaultPlumbing.waterPointsColdOnly ?? 0
+  );
+  const [drainPoints, setDrainPoints] = useState(
+    initialPreset.defaultPlumbing.drainPoints
+  );
+  const [stopValves, setStopValves] = useState(initialPreset.defaultPlumbing.stopValves);
+  const [metersPipeRun, setMetersPipeRun] = useState(
+    initialPreset.defaultPlumbing.metersPipeRun
+  );
   const [waterHeaterType, setWaterHeaterType] = useState<
     'ninguno' | 'termo_electrico' | 'aerotermia_acs' | 'caldera_gas'
   >('ninguno');
 
   // HVAC configuration state
-  const [splitUnits, setSplitUnits] = useState(0);
-  const [metersRefrigerantLine, setMetersRefrigerantLine] = useState(0);
-  const [grillesCount, setGrillesCount] = useState(0);
+  const [splitUnits, setSplitUnits] = useState(initialPreset.defaultHvac.splitUnits);
+  const [metersRefrigerantLine, setMetersRefrigerantLine] = useState(
+    initialPreset.defaultHvac.metersRefrigerantLine
+  );
+  const [grillesCount, setGrillesCount] = useState(initialPreset.defaultHvac.grillesCount);
   const [areaM2, setAreaM2] = useState<number>(20);
   const [heightM, setHeightM] = useState<number>(2.5);
   const [hvacEquipmentType, setHvacEquipmentType] = useState<
@@ -259,7 +295,7 @@ export function RoomConfiguratorModal({
   // Generate preview of items
   const generatedItems = useMemo(() => {
     const rawItems = generateRoomLineItems({
-      discipline: chapterDiscipline,
+      discipline: effectiveDiscipline,
       zoneName: zoneName.trim() || 'Estancia',
       isWetZone,
       prefixCode: chapterCode,
@@ -334,7 +370,7 @@ export function RoomConfiguratorModal({
       ? applyAdminCostsToLineItems(itemsWithLocation, adminSettingsCache).items
       : itemsWithLocation;
   }, [
-    chapterDiscipline,
+    effectiveDiscipline,
     zoneName,
     isWetZone,
     chapterCode,
@@ -420,6 +456,40 @@ export function RoomConfiguratorModal({
 
         {/* Cuerpo del Modal con Scroll */}
         <div className="p-5 overflow-y-auto space-y-6 flex-1">
+          {/* SELECTOR DE GREMIO PARA CAPÍTULOS MANUALES / GENERALES */}
+          {chapterDiscipline === 'general' && (
+            <div className="p-3.5 bg-primary/5 border border-primary/20 rounded-xl space-y-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-primary block">
+                Gremio a configurar dentro de este capítulo general:
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'electricidad', label: 'Electricidad (REBT)' },
+                    { id: 'fontaneria', label: 'Fontanería (CTE)' },
+                    { id: 'climatizacion', label: 'Climatización (RITE)' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setGeneralDisciplineTab(tab.id);
+                      handleSelectPreset(getDefaultPresetForDiscipline(tab.id, allPresets));
+                    }}
+                    className={`px-3 py-2 rounded-lg border text-xs font-semibold transition-all ${
+                      generalDisciplineTab === tab.id
+                        ? 'border-primary bg-primary text-primary-foreground shadow-xs'
+                        : 'border-border bg-card hover:bg-muted text-foreground'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* SELECTOR DE UBICACIÓN EN EL INMUEBLE (solo si hay más de 1 planta o unidad) */}
           {locations.length > 1 && (
             <div className="p-4 bg-primary/5 border border-primary/20 rounded-xl space-y-2">
@@ -633,18 +703,18 @@ export function RoomConfiguratorModal({
 
             {(suggestedCableMeters > 0 ||
               suggestedPipeMeters > 0 ||
-              (chapterDiscipline === 'electricidad' && lightingRecommendation)) && (
+              (effectiveDiscipline === 'electricidad' && lightingRecommendation)) && (
               <div className="p-2.5 rounded-lg bg-primary/5 border border-primary/15 space-y-2">
                 <div className="flex items-start gap-1.5">
                   <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
                   <span className="text-[11px] text-muted-foreground">
-                    {chapterDiscipline === 'electricidad' && lightingRecommendation
+                    {effectiveDiscipline === 'electricidad' && lightingRecommendation
                       ? `${lightingRecommendation.note} Cable estimado: perímetro + subidas verticales + holgura.`
                       : 'Estimación orientativa basada en perímetro + subidas verticales (puntos × altura × 0.7) + holgura (puntos × 0.5m).'}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                  {chapterDiscipline === 'electricidad' && lightingRecommendation && (
+                  {effectiveDiscipline === 'electricidad' && lightingRecommendation && (
                     <>
                       <button
                         type="button"
@@ -698,7 +768,7 @@ export function RoomConfiguratorModal({
           </div>
 
           {/* 4. CONTADORES SEGÚN GREMIO */}
-          {chapterDiscipline === 'electricidad' && (
+          {effectiveDiscipline === 'electricidad' && (
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-xs font-bold text-amber-600 dark:text-amber-400 uppercase tracking-wider">
                 <Zap className="w-4 h-4" />
@@ -1268,7 +1338,7 @@ export function RoomConfiguratorModal({
             </div>
           )}
 
-          {chapterDiscipline === 'fontaneria' && (
+          {effectiveDiscipline === 'fontaneria' && (
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-xs font-bold text-sky-600 dark:text-sky-400 uppercase tracking-wider">
                 <Droplet className="w-4 h-4" />
@@ -1451,7 +1521,7 @@ export function RoomConfiguratorModal({
             </div>
           )}
 
-          {chapterDiscipline === 'climatizacion' && (
+          {effectiveDiscipline === 'climatizacion' && (
             <div className="space-y-4">
               <div className="flex items-center gap-2 text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">
                 <Flame className="w-4 h-4" />

@@ -10,7 +10,8 @@ export type FinancialConceptKey =
   | 'beneficio_industrial'
   | 'descuento_comercial_vs_proveedor'
   | 'regla_aeat_40'
-  | 'isp_0';
+  | 'isp_0'
+  | 'imprevistos_escenarios';
 
 export interface FinancialConceptEntry {
   key: FinancialConceptKey;
@@ -116,11 +117,28 @@ export const FINANCIAL_CONCEPTS_GLOSSARY: FinancialConceptEntry[] = [
   },
 ];
 
+export const EXTENDED_FINANCIAL_CONCEPTS: FinancialConceptEntry[] = [
+  {
+    key: 'imprevistos_escenarios',
+    title: 'Colchón de Imprevistos de Obra (%) y Comparador de Escenarios',
+    shortBadge: 'Imprevistos',
+    plainSummary:
+      'Es un porcentaje de seguridad sobre el Coste de Ejecución (CD + CI) para absorber desviaciones reales en obra: rozas inesperadas, tiempos muertos por falta de accesos, cambios de trazado o remates no previstos en planos. El comparador te permite comparar el Escenario Base (0%) frente al Escenario con Imprevistos y decidir cuál entregas al cliente.',
+    formulaOrRule:
+      'Imprevistos (€) = (CD + CI) × % Imprevistos. Ejecución Ajustada = (CD + CI) + Imprevistos; sobre ella se aplican GG% y BI%.',
+    practicalExample:
+      'En una subcontrata de climatización de 18.779,72 € de Coste Directo (507,56 h a 37 €/h), añadir un 6% de imprevistos cubre ~1.126,78 € de riesgo técnico antes de aplicar GG 13% y BI 6%, pudiendo emitir al cliente ambos escenarios.',
+    whereConfigured:
+      'Paso 3 (Escalera Financiera REA y Comparador de Escenarios) y Paso 5 (Emisión PDF).',
+  },
+];
+
 export function getFinancialConcept(
   key: FinancialConceptKey
 ): FinancialConceptEntry {
   return (
     FINANCIAL_CONCEPTS_GLOSSARY.find((item) => item.key === key) ??
+    EXTENDED_FINANCIAL_CONCEPTS.find((item) => item.key === key) ??
     FINANCIAL_CONCEPTS_GLOSSARY[0]
   );
 }

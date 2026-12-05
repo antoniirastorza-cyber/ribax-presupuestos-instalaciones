@@ -7,6 +7,7 @@ import type {
   Discipline,
   Estimate,
   FinancialLadder,
+  FinancialScenarioId,
   InstallerAgent,
   LegalTerms,
   LineItem,
@@ -21,11 +22,13 @@ import {
 } from '../math/money';
 import {
   calculateChapterProfitability,
+  calculateFinancialScenarios,
   calculatePricingLadder,
   extractEstimateCostBreakdown,
   recalculateEstimateFinancials,
   type ChapterProfitabilityRow,
   type EstimateCostBreakdown,
+  type FinancialScenarioComparison,
 } from '../math/pricing-ladder';
 import {
   checkAeatReducedVatEligibility,
@@ -51,6 +54,19 @@ export interface ClientPdfOptions {
   groupBy: ClientPdfGrouping;
   priceDetail: ClientPdfPriceDetail;
   includeDraftWatermark?: boolean;
+  scenarioOverride?: FinancialScenarioId;
+  filenameSuffix?: string;
+}
+
+export interface InternalStudyPdfOptions {
+  scenarioOverride?: FinancialScenarioId;
+  filenameSuffix?: string;
+}
+
+export interface PdfScenarioMeta {
+  activeScenario: FinancialScenarioId;
+  contingencyPct: number;
+  label: string;
 }
 
 export interface VatClauseInfo {
@@ -115,6 +131,8 @@ export interface ClientPdfData {
   documentTitle: string;
   options: ClientPdfOptions;
   meta: PdfHeaderMeta;
+  isLaborOnlyMode: boolean;
+  scenarioInfo: PdfScenarioMeta;
   sections: ClientPdfSection[];
   totals: ClientPdfTotals;
   vatClause: VatClauseInfo;
@@ -173,6 +191,9 @@ export interface InternalStudyChapter {
 export interface InternalStudyPdfData {
   confidentialBanner: string;
   meta: PdfHeaderMeta;
+  isLaborOnlyMode: boolean;
+  scenarioInfo: PdfScenarioMeta;
+  scenarioComparison: FinancialScenarioComparison;
   costBreakdown: EstimateCostBreakdown;
   financials: FinancialLadder;
   chapterProfitability: ChapterProfitabilityRow[];
@@ -248,14 +269,23 @@ export interface WorkOrderAuditAlert {
   acknowledged: boolean;
 }
 
+export interface WorkOrderChapterLaborRow {
+  chapterCode: string;
+  chapterName: string;
+  totalHours: number;
+  estimatedWorkdays8h: number;
+}
+
 export interface WorkOrderPdfData {
   documentTitle: string;
   noPriceNotice: string;
   meta: PdfHeaderMeta;
+  isLaborOnlyMode: boolean;
   locationGroups: WorkOrderLocationGroup[];
   consolidatedMaterials: ConsolidatedMaterialRow[];
   consolidatedMachinery: ConsolidatedMachineryRow[];
   laborByTrade: ConsolidatedLaborRow[];
+  laborByChapter: WorkOrderChapterLaborRow[];
   totalLaborHours: number;
   auditAlerts: WorkOrderAuditAlert[];
   technicalNotes: string;
@@ -549,6 +579,51 @@ export function resolveItemLocationLabel(item: LineItem): string {
   return 'General / Sin estancia asignada';
 }
 
+function resolveEstimateForScenario(
+  estimate: Estimate,
+  scenarioOverride?: FinancialScenarioId
+): Estimate {
+  if (!scenarioOverride) return estimate;
+  return {
+    ...estimate,
+    financials: {
+      ...estimate.financials,
+      activeScenario: scenarioOverride,
+    },
+  };
+}
+
+function resolveScenarioMeta(financials: FinancialLadder): PdfScenarioMeta {
+  const contingencyPct = financials.contingencyPct ?? 0;
+  const activeScenario: FinancialScenarioId =
+    financials.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
+  const pctLabel = formatNumberEs(contingencyPct);
+  const label =
+    activeScenario === 'with_contingency' && contingencyPct > 0
+      ? `Escenario con ${pctLabel}% de Imprevistos`
+      : contingencyPct > 0
+      ? `Escenario Base (0% Imprevistos aplicados; referencia ${pctLabel}% disponible)`
+      : 'Escenario Base';
+
+  return {
+    activeScenario,
+    contingencyPct,
+    label,
+  };
+}
+
+function resolveIsLaborOnly(
+  financials: FinancialLadder,
+  costBreakdown: EstimateCostBreakdown
+): boolean {
+  if (financials.laborOnlyMode) return true;
+  return Boolean(
+    financials.clientSuppliedMaterials &&
+      costBreakdown.materialCostTotal === 0 &&
+      costBreakdown.laborCostTotal > 0
+  );
+}
+
 /**
  * Computes live REA financial ladder and allocates `grossSaleSubtotal` across all
  * line items proportionally to their direct cost using Decimal.js, reconciling any
@@ -556,23 +631,36 @@ export function resolveItemLocationLabel(item: LineItem): string {
  * - sum(chapters.subtotalPrice) === liveFinancials.grossSaleSubtotal
  * - grossSaleSubtotal - commercialDiscountAmount === liveFinancials.netTaxBase
  */
-export function allocateEstimateSalePrices(estimate: Estimate): EstimateSaleAllocation {
-  const costBreakdown = extractEstimateCostBreakdown(estimate.chapters);
+export function allocateEstimateSalePrices(
+  estimate: Estimate,
+  scenarioOverride?: FinancialScenarioId
+): EstimateSaleAllocation {
+  const effectiveEstimate = resolveEstimateForScenario(estimate, scenarioOverride);
+  const costBreakdown = extractEstimateCostBreakdown(effectiveEstimate.chapters);
+  const contingencyPct = effectiveEstimate.financials.contingencyPct ?? 0;
+  const activeScenario: FinancialScenarioId =
+    effectiveEstimate.financials.activeScenario ??
+    (contingencyPct > 0 ? 'with_contingency' : 'base');
   const liveFinancials = calculatePricingLadder({
     directCostTotal: costBreakdown.directCostTotal,
     materialCostTotal: costBreakdown.materialCostTotal,
     laborCostTotal: costBreakdown.laborCostTotal,
     laborHoursTotal: costBreakdown.laborHoursTotal,
     machineryCostTotal: costBreakdown.machineryCostTotal,
-    indirectCostPercentage: estimate.financials.indirectCostPercentage,
-    overheadPercentage: estimate.financials.overheadPercentage,
-    industrialProfitPercentage: estimate.financials.industrialProfitPercentage,
-    commercialDiscountPercentage: estimate.financials.commercialDiscountPercentage ?? 0,
-    vatType: estimate.financials.vatType,
-    clientSuppliedMaterials: estimate.financials.clientSuppliedMaterials,
+    indirectCostPercentage: effectiveEstimate.financials.indirectCostPercentage,
+    contingencyPct,
+    activeScenario,
+    laborOnlyMode: Boolean(effectiveEstimate.financials.laborOnlyMode),
+    overheadPercentage: effectiveEstimate.financials.overheadPercentage,
+    industrialProfitPercentage: effectiveEstimate.financials.industrialProfitPercentage,
+    commercialDiscountPercentage:
+      effectiveEstimate.financials.commercialDiscountPercentage ?? 0,
+    vatType: effectiveEstimate.financials.vatType,
+    clientSuppliedMaterials: effectiveEstimate.financials.clientSuppliedMaterials,
     aeatIsNaturalPersonOrCommunity:
-      estimate.financials.aeatIsNaturalPersonOrCommunity ?? true,
-    aeatDwellingOverTwoYears: estimate.financials.aeatDwellingOverTwoYears ?? true,
+      effectiveEstimate.financials.aeatIsNaturalPersonOrCommunity ?? true,
+    aeatDwellingOverTwoYears:
+      effectiveEstimate.financials.aeatDwellingOverTwoYears ?? true,
   });
 
   const grossSaleSubtotal = roundMoney(
@@ -690,12 +778,19 @@ export function buildClientPdfData(
     groupBy: options.groupBy ?? 'chapter',
     priceDetail: options.priceDetail ?? 'detailed',
     includeDraftWatermark: options.includeDraftWatermark,
+    scenarioOverride: options.scenarioOverride,
+    filenameSuffix: options.filenameSuffix,
   };
 
   const legalTerms = resolveEffectiveLegalTerms(estimate, adminSettings);
   const meta = buildHeaderMeta(estimate, legalTerms);
-  const allocation = allocateEstimateSalePrices(estimate);
+  const allocation = allocateEstimateSalePrices(estimate, resolvedOptions.scenarioOverride);
   const audit = auditReport ?? runTechnicalAudit(estimate);
+  const isLaborOnlyMode = resolveIsLaborOnly(
+    allocation.liveFinancials,
+    allocation.costBreakdown
+  );
+  const scenarioInfo = resolveScenarioMeta(allocation.liveFinancials);
 
   const toClientItem = (entry: AllocatedLineItem): ClientPdfLineItem => ({
     id: entry.item.id,
@@ -778,6 +873,8 @@ export function buildClientPdfData(
     documentTitle: 'PRESUPUESTO DE INSTALACIONES',
     options: resolvedOptions,
     meta,
+    isLaborOnlyMode,
+    scenarioInfo,
     sections,
     totals: {
       chaptersSubtotal,
@@ -817,12 +914,20 @@ function findMaterialOverride(
 export function buildInternalStudyPdfData(
   estimate: Estimate,
   adminSettings?: AdminSettings,
-  auditReport?: TechnicalAuditReport
+  auditReport?: TechnicalAuditReport,
+  options: InternalStudyPdfOptions = {}
 ): InternalStudyPdfData {
-  const legalTerms = resolveEffectiveLegalTerms(estimate, adminSettings);
-  const meta = buildHeaderMeta(estimate, legalTerms);
-  const allocation = allocateEstimateSalePrices(estimate);
-  const audit = auditReport ?? runTechnicalAudit(estimate);
+  const effectiveEstimate = resolveEstimateForScenario(estimate, options.scenarioOverride);
+  const legalTerms = resolveEffectiveLegalTerms(effectiveEstimate, adminSettings);
+  const meta = buildHeaderMeta(effectiveEstimate, legalTerms);
+  const allocation = allocateEstimateSalePrices(effectiveEstimate, options.scenarioOverride);
+  const audit = auditReport ?? runTechnicalAudit(effectiveEstimate);
+  const isLaborOnlyMode = resolveIsLaborOnly(
+    allocation.liveFinancials,
+    allocation.costBreakdown
+  );
+  const scenarioInfo = resolveScenarioMeta(allocation.liveFinancials);
+  const scenarioComparison = calculateFinancialScenarios(effectiveEstimate);
   const overrides = adminSettings?.materialOverrides ?? [];
 
   const chapterProfitability = calculateChapterProfitability(
@@ -915,6 +1020,9 @@ export function buildInternalStudyPdfData(
   return {
     confidentialBanner: 'DOCUMENTO CONFIDENCIAL — USO INTERNO (NO ENTREGAR AL CLIENTE)',
     meta,
+    isLaborOnlyMode,
+    scenarioInfo,
+    scenarioComparison,
     costBreakdown: allocation.costBreakdown,
     financials: allocation.liveFinancials,
     chapterProfitability,
@@ -1029,8 +1137,10 @@ export function buildWorkOrderPdfData(
     }
   >();
   const laborHoursMap = new Map<string, Decimal>();
+  const chapterHoursList: WorkOrderChapterLaborRow[] = [];
 
   for (const chap of estimate.chapters) {
+    let chapHoursDec = toDecimal(0);
     for (const item of chap.items) {
       const locationLabel = resolveItemLocationLabel(item);
       const sortOrder = getLocationSortKey(item, estimate.project.buildingStructure);
@@ -1072,6 +1182,7 @@ export function buildWorkOrderPdfData(
           const trade = classifyTradeCategory(comp.resourceName, itemDiscipline);
           const prevHours = laborHoursMap.get(trade) ?? toDecimal(0);
           laborHoursMap.set(trade, prevHours.plus(requiredDec));
+          chapHoursDec = chapHoursDec.plus(requiredDec);
         } else if (comp.kind === 'machinery') {
           const maKey = normalizeMaterialKey(comp.resourceName, comp.unit);
           const existingMach = machineryMap.get(maKey);
@@ -1118,6 +1229,19 @@ export function buildWorkOrderPdfData(
           tasks: [task],
         });
       }
+    }
+
+    const chHours = chapHoursDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+    if (chHours > 0) {
+      chapterHoursList.push({
+        chapterCode: chap.code,
+        chapterName: stripPricesFromWorkOrderText(chap.name),
+        totalHours: chHours,
+        estimatedWorkdays8h: chapHoursDec
+          .dividedBy(8)
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+          .toNumber(),
+      });
     }
   }
 
@@ -1193,15 +1317,22 @@ export function buildWorkOrderPdfData(
       acknowledged: f.acknowledged,
     }));
 
+  const isLaborOnlyMode = Boolean(
+    estimate.financials.laborOnlyMode ||
+      (estimate.financials.clientSuppliedMaterials && consolidatedMaterials.length === 0)
+  );
+
   return {
     documentTitle: 'ORDEN DE TRABAJO / HOJA DE OBRA',
     noPriceNotice:
       'DOCUMENTO TÉCNICO PARA EJECUCIÓN EN OBRA — SIN VALORACIÓN ECONÓMICA NI PRECIOS',
     meta,
+    isLaborOnlyMode,
     locationGroups,
     consolidatedMaterials,
     consolidatedMachinery,
     laborByTrade,
+    laborByChapter: chapterHoursList,
     totalLaborHours,
     auditAlerts,
     technicalNotes: stripPricesFromWorkOrderText(

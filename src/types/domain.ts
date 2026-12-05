@@ -161,6 +161,8 @@ export interface ParametricAssembly {
 
 export type VatRegimeType = 'general_21' | 'reducido_10' | 'isp_0';
 
+export type FinancialScenarioId = 'base' | 'with_contingency';
+
 export interface FinancialLadder {
   directCost: number; // Suma de costes directos (CD)
   indirectCostPercentage: number; // % CI (ej: 5%)
@@ -194,6 +196,12 @@ export interface FinancialLadder {
   netProfitOnCostPercentage?: number; // % beneficio neto sobre coste empresa (CD + CI + GG)
   aeatIsNaturalPersonOrCommunity?: boolean; // Requisito 1 AEAT: particular o comunidad de propietarios
   aeatDwellingOverTwoYears?: boolean; // Requisito 2 AEAT: vivienda > 2 años
+  // Campos Hito 7: Imprevistos de obra, comparador de escenarios y modo Solo Mano de Obra
+  contingencyPct?: number; // % de imprevistos configurado (ej: 6%)
+  contingencyAmount?: number; // Importe de imprevistos aplicado en el escenario activo
+  executionCostWithContingency?: number; // CD + CI + Imprevistos
+  activeScenario?: FinancialScenarioId; // 'base' (0% imprevistos) | 'with_contingency'
+  laborOnlyMode?: boolean; // true cuando el presupuesto es Solo Mano de Obra (materiales = 0 €)
 }
 
 // ── ESTRUCTURA DEL INMUEBLE Y CONDICIONES LEGALES ─────────────────────────

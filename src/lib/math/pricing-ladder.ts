@@ -13,6 +13,7 @@ import type {
   Discipline,
   Estimate,
   FinancialLadder,
+  FinancialScenarioId,
   VatRegimeType,
 } from '../../types/domain';
 
@@ -38,6 +39,7 @@ export function calculateDirectCost(input: DirectCostInput): number {
 
 export interface PricingFactors {
   indirectCostPercentage?: number; // default 5%
+  contingencyPct?: number; // default 0% (Imprevistos de obra)
   overheadPercentage?: number; // default 13% (Gastos Generales)
   industrialProfitPercentage?: number; // default 6% (Beneficio Industrial)
 }
@@ -51,6 +53,7 @@ export function calculateLineItemTotals(
   factors: PricingFactors = {}
 ) {
   const ciPercent = factors.indirectCostPercentage ?? 5;
+  const contingencyPercent = factors.contingencyPct ?? 0;
   const ggPercent = factors.overheadPercentage ?? 13;
   const biPercent = factors.industrialProfitPercentage ?? 6;
 
@@ -64,13 +67,17 @@ export function calculateLineItemTotals(
   const totalCost = multiplyMoney(unitCost, quantity);
 
   // Price Build formula standard in Spain:
-  // PVU = (CD * (1 + CI%)) * (1 + GG% + BI%)
+  // PVU = (CD * (1 + CI%)) * (1 + Imprevistos%) * (1 + GG% + BI%)
   const ciMultiplier = toDecimal(1).plus(toDecimal(ciPercent).dividedBy(100));
+  const contingencyMultiplier = toDecimal(1).plus(toDecimal(contingencyPercent).dividedBy(100));
   const marginMultiplier = toDecimal(1).plus(
     toDecimal(ggPercent).plus(toDecimal(biPercent)).dividedBy(100)
   );
 
-  const unitPriceDec = toDecimal(unitCost).times(ciMultiplier).times(marginMultiplier);
+  const unitPriceDec = toDecimal(unitCost)
+    .times(ciMultiplier)
+    .times(contingencyMultiplier)
+    .times(marginMultiplier);
   const unitPrice = roundMoney(unitPriceDec);
   const totalPrice = multiplyMoney(unitPrice, quantity);
 
@@ -93,6 +100,8 @@ export interface PricingLadderInput extends PricingFactors {
   clientSuppliedMaterials?: boolean;
   aeatIsNaturalPersonOrCommunity?: boolean;
   aeatDwellingOverTwoYears?: boolean;
+  activeScenario?: FinancialScenarioId;
+  laborOnlyMode?: boolean;
 }
 
 function clampPercentage(value: number | undefined, fallback: number, max?: number): number {
@@ -113,12 +122,17 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
   const machCost = roundMoney(input.machineryCostTotal ?? 0);
 
   const ciPct = clampPercentage(input.indirectCostPercentage, 5);
+  const contingencyPct = clampPercentage(input.contingencyPct, 0, 100);
+  const activeScenario: FinancialScenarioId =
+    input.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
+  const effectiveContingencyPct = activeScenario === 'with_contingency' ? contingencyPct : 0;
   const ggPct = clampPercentage(input.overheadPercentage, 13);
   const biPct = clampPercentage(input.industrialProfitPercentage, 6);
   const commercialDiscountPct = clampPercentage(input.commercialDiscountPercentage, 0, 100);
 
   const vatType: VatRegimeType = input.vatType ?? 'general_21';
   const clientSupplied = Boolean(input.clientSuppliedMaterials);
+  const laborOnlyMode = Boolean(input.laborOnlyMode);
   const isNaturalPersonOrCommunity = input.aeatIsNaturalPersonOrCommunity ?? true;
   const isDwellingOverTwoYears = input.aeatDwellingOverTwoYears ?? true;
 
@@ -126,15 +140,21 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
   const ciAmount = percentageOf(cd, ciPct);
   // Execution cost: CD + CI
   const executionCost = roundMoney(toDecimal(cd).plus(toDecimal(ciAmount)));
+  // Contingency amount: (CD + CI) * effectiveContingencyPct%
+  const contingencyAmount =
+    effectiveContingencyPct > 0 ? percentageOf(executionCost, effectiveContingencyPct) : 0;
+  const executionCostWithContingency = roundMoney(
+    toDecimal(executionCost).plus(toDecimal(contingencyAmount))
+  );
 
-  // GG amount: executionCost * GG%
-  const ggAmount = percentageOf(executionCost, ggPct);
-  // BI amount: executionCost * BI%
-  const biAmount = percentageOf(executionCost, biPct);
+  // GG amount: (CD + CI + Imprevistos) * GG%
+  const ggAmount = percentageOf(executionCostWithContingency, ggPct);
+  // BI amount: (CD + CI + Imprevistos) * BI%
+  const biAmount = percentageOf(executionCostWithContingency, biPct);
 
   // Gross sale subtotal before commercial discount
   const grossSaleSubtotal = roundMoney(
-    toDecimal(executionCost).plus(toDecimal(ggAmount)).plus(toDecimal(biAmount))
+    toDecimal(executionCostWithContingency).plus(toDecimal(ggAmount)).plus(toDecimal(biAmount))
   );
 
   // Commercial discount on gross sale subtotal
@@ -159,7 +179,10 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
   const grossMarginOnCostPercentage =
     cd > 0 ? roundMoney(toDecimal(grossMarginAmount).dividedBy(toDecimal(cd)).times(100)) : 0;
 
-  const companyCost = toDecimal(cd).plus(toDecimal(ciAmount)).plus(toDecimal(ggAmount));
+  const companyCost = toDecimal(cd)
+    .plus(toDecimal(ciAmount))
+    .plus(toDecimal(contingencyAmount))
+    .plus(toDecimal(ggAmount));
   const netProfitAmount = roundMoney(toDecimal(netTaxBase).minus(companyCost));
   const netProfitOnSalePercentage =
     netTaxBase > 0
@@ -212,6 +235,11 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
     netProfitOnCostPercentage,
     aeatIsNaturalPersonOrCommunity: isNaturalPersonOrCommunity,
     aeatDwellingOverTwoYears: isDwellingOverTwoYears,
+    contingencyPct,
+    contingencyAmount,
+    executionCostWithContingency,
+    activeScenario,
+    laborOnlyMode,
   };
 }
 
@@ -404,6 +432,25 @@ export function recalculateEstimateFinancials(
   overrides: Partial<PricingLadderInput> = {}
 ): Estimate {
   const ciPct = overrides.indirectCostPercentage ?? estimate.financials.indirectCostPercentage;
+  const prevContingencyPct = estimate.financials.contingencyPct ?? 0;
+  const contingencyPct = overrides.contingencyPct ?? prevContingencyPct;
+  let activeScenario: FinancialScenarioId;
+  if (overrides.activeScenario !== undefined) {
+    activeScenario = overrides.activeScenario;
+  } else if (overrides.contingencyPct !== undefined) {
+    if (contingencyPct > 0 && prevContingencyPct === 0) {
+      activeScenario = 'with_contingency';
+    } else if (contingencyPct === 0) {
+      activeScenario = 'base';
+    } else {
+      activeScenario = estimate.financials.activeScenario ?? 'with_contingency';
+    }
+  } else {
+    activeScenario =
+      estimate.financials.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
+  }
+  const effectiveContingencyPct = activeScenario === 'with_contingency' ? contingencyPct : 0;
+
   const ggPct = overrides.overheadPercentage ?? estimate.financials.overheadPercentage;
   const biPct = overrides.industrialProfitPercentage ?? estimate.financials.industrialProfitPercentage;
   const commercialDiscountPct =
@@ -413,6 +460,8 @@ export function recalculateEstimateFinancials(
   const vatType = overrides.vatType ?? estimate.financials.vatType;
   const clientSuppliedMaterials =
     overrides.clientSuppliedMaterials ?? estimate.financials.clientSuppliedMaterials;
+  const laborOnlyMode =
+    overrides.laborOnlyMode ?? Boolean(estimate.financials.laborOnlyMode);
   const aeatIsNaturalPersonOrCommunity =
     overrides.aeatIsNaturalPersonOrCommunity ??
     estimate.financials.aeatIsNaturalPersonOrCommunity ??
@@ -428,8 +477,11 @@ export function recalculateEstimateFinancials(
         const unitCost = roundMoney(item.unitCost);
         const totalCost = multiplyMoney(unitCost, item.quantity);
         const ciMult = toDecimal(1).plus(toDecimal(ciPct).dividedBy(100));
+        const contMult = toDecimal(1).plus(toDecimal(effectiveContingencyPct).dividedBy(100));
         const marginMult = toDecimal(1).plus(toDecimal(ggPct).plus(biPct).dividedBy(100));
-        const unitPrice = roundMoney(toDecimal(unitCost).times(ciMult).times(marginMult));
+        const unitPrice = roundMoney(
+          toDecimal(unitCost).times(ciMult).times(contMult).times(marginMult)
+        );
         const totalPrice = multiplyMoney(unitPrice, item.quantity);
         return {
           ...item,
@@ -442,6 +494,7 @@ export function recalculateEstimateFinancials(
 
       const totals = calculateLineItemTotals(item.components, item.quantity, {
         indirectCostPercentage: ciPct,
+        contingencyPct: effectiveContingencyPct,
         overheadPercentage: ggPct,
         industrialProfitPercentage: biPct,
       });
@@ -475,6 +528,9 @@ export function recalculateEstimateFinancials(
     laborHoursTotal: breakdown.laborHoursTotal,
     machineryCostTotal: breakdown.machineryCostTotal,
     indirectCostPercentage: ciPct,
+    contingencyPct,
+    activeScenario,
+    laborOnlyMode,
     overheadPercentage: ggPct,
     industrialProfitPercentage: biPct,
     commercialDiscountPercentage: commercialDiscountPct,
@@ -488,5 +544,91 @@ export function recalculateEstimateFinancials(
     ...estimate,
     chapters: updatedChapters,
     financials: updatedFinancials,
+  };
+}
+
+export interface FinancialScenarioComparison {
+  contingencyPct: number;
+  activeScenario: FinancialScenarioId;
+  base: FinancialLadder;
+  withContingency: FinancialLadder;
+  deltaContingencyAmount: number;
+  deltaNetTaxBase: number;
+  deltaNetProfit: number;
+  deltaTotalWithTax: number;
+  deltaPctOnBase: number;
+}
+
+/**
+ * Compares the Base scenario (0% contingency) against the With-Contingency scenario
+ * using strict Decimal.js arithmetic without mutating the estimate.
+ */
+export function calculateFinancialScenarios(
+  estimate: Estimate,
+  contingencyPctOverride?: number
+): FinancialScenarioComparison {
+  const breakdown = extractEstimateCostBreakdown(estimate.chapters);
+  const contingencyPct = clampPercentage(
+    contingencyPctOverride ?? estimate.financials.contingencyPct,
+    0,
+    100
+  );
+  const activeScenario: FinancialScenarioId =
+    estimate.financials.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
+
+  const commonInput: PricingLadderInput = {
+    directCostTotal: breakdown.directCostTotal,
+    materialCostTotal: breakdown.materialCostTotal,
+    laborCostTotal: breakdown.laborCostTotal,
+    laborHoursTotal: breakdown.laborHoursTotal,
+    machineryCostTotal: breakdown.machineryCostTotal,
+    indirectCostPercentage: estimate.financials.indirectCostPercentage,
+    overheadPercentage: estimate.financials.overheadPercentage,
+    industrialProfitPercentage: estimate.financials.industrialProfitPercentage,
+    commercialDiscountPercentage: estimate.financials.commercialDiscountPercentage ?? 0,
+    vatType: estimate.financials.vatType,
+    clientSuppliedMaterials: estimate.financials.clientSuppliedMaterials,
+    laborOnlyMode: Boolean(estimate.financials.laborOnlyMode),
+    aeatIsNaturalPersonOrCommunity:
+      estimate.financials.aeatIsNaturalPersonOrCommunity ?? true,
+    aeatDwellingOverTwoYears: estimate.financials.aeatDwellingOverTwoYears ?? true,
+    contingencyPct,
+  };
+
+  const base = calculatePricingLadder({
+    ...commonInput,
+    activeScenario: 'base',
+  });
+
+  const withContingency = calculatePricingLadder({
+    ...commonInput,
+    activeScenario: 'with_contingency',
+  });
+
+  const deltaContingencyAmount = roundMoney(withContingency.contingencyAmount ?? 0);
+  const deltaNetTaxBase = roundMoney(
+    toDecimal(withContingency.netTaxBase).minus(toDecimal(base.netTaxBase))
+  );
+  const deltaNetProfit = roundMoney(
+    toDecimal(withContingency.netProfitAmount ?? 0).minus(toDecimal(base.netProfitAmount ?? 0))
+  );
+  const deltaTotalWithTax = roundMoney(
+    toDecimal(withContingency.totalWithTax).minus(toDecimal(base.totalWithTax))
+  );
+  const deltaPctOnBase =
+    base.netTaxBase > 0
+      ? roundMoney(toDecimal(deltaNetTaxBase).dividedBy(toDecimal(base.netTaxBase)).times(100))
+      : 0;
+
+  return {
+    contingencyPct,
+    activeScenario,
+    base,
+    withContingency,
+    deltaContingencyAmount,
+    deltaNetTaxBase,
+    deltaNetProfit,
+    deltaTotalWithTax,
+    deltaPctOnBase,
   };
 }

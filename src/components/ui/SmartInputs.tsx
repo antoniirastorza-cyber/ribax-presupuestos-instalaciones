@@ -1,4 +1,4 @@
-import { useState, useEffect, type InputHTMLAttributes, type TextareaHTMLAttributes } from 'react';
+import { useState, type InputHTMLAttributes, type KeyboardEvent, type TextareaHTMLAttributes } from 'react';
 import { VoiceDictationButton } from '../common/VoiceDictationButton';
 
 // ── 1. DICTATION INPUT ──────────────────────────────────────────────────────
@@ -115,6 +115,15 @@ interface NumericInputProps {
   className?: string;
   disabled?: boolean;
   id?: string;
+  /** Si es true, solo propaga onChange al confirmar (onBlur o Enter) para evitar saltos durante la escritura. */
+  commitOnBlurOnly?: boolean;
+}
+
+function clampNumericValue(val: number, min?: number, max?: number): number {
+  let next = val;
+  if (min !== undefined && next < min) next = min;
+  if (max !== undefined && next > max) next = max;
+  return next;
 }
 
 export function NumericInput({
@@ -130,37 +139,67 @@ export function NumericInput({
   className = '',
   disabled,
   id,
+  commitOnBlurOnly = false,
 }: NumericInputProps) {
-  // Keep local string state to allow natural typing with commas or backspaces
-  const [localVal, setLocalVal] = useState<string>(
-    value === undefined || value === null || isNaN(value) ? '' : String(value)
-  );
+  const [isFocused, setIsFocused] = useState(false);
+  const [draftVal, setDraftVal] = useState<string>('');
 
-  useEffect(() => {
-    const parsedLocal = parseFloat(localVal.replace(',', '.'));
-    if (parsedLocal !== value && !isNaN(value)) {
-      setLocalVal(String(value));
-    }
-  }, [value, localVal]);
+  const formattedPropValue =
+    value === undefined || value === null || Number.isNaN(value) ? '' : String(value);
+  const displayVal = isFocused ? draftVal : formattedPropValue;
 
   const handleChange = (raw: string) => {
-    setLocalVal(raw);
-    if (!raw.trim()) {
-      onChange(0);
+    setDraftVal(raw);
+    if (commitOnBlurOnly) return;
+
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-' || trimmed.endsWith('.') || trimmed.endsWith(',')) {
       return;
     }
 
-    const normalized = raw.replace(',', '.');
+    const normalized = trimmed.replace(',', '.');
     const parsed = mode === 'integer' ? parseInt(normalized, 10) : parseFloat(normalized);
 
-    if (!isNaN(parsed)) {
-      if (min !== undefined && parsed < min) {
-        onChange(min);
-      } else if (max !== undefined && parsed > max) {
-        onChange(max);
-      } else {
+    if (!Number.isNaN(parsed) && Number.isFinite(parsed)) {
+      const withinMin = min === undefined || parsed >= min;
+      const withinMax = max === undefined || parsed <= max;
+      if (withinMin && withinMax) {
         onChange(parsed);
       }
+    }
+  };
+
+  const commitDraft = (rawToCommit: string) => {
+    const trimmed = rawToCommit.trim();
+    if (!trimmed) {
+      const fallback = clampNumericValue(0, min, max);
+      onChange(fallback);
+      setDraftVal(String(fallback));
+      return;
+    }
+
+    const normalized = trimmed.replace(',', '.');
+    const parsed = mode === 'integer' ? parseInt(normalized, 10) : parseFloat(normalized);
+
+    if (Number.isNaN(parsed) || !Number.isFinite(parsed)) {
+      setDraftVal(formattedPropValue);
+      return;
+    }
+
+    const clamped = clampNumericValue(parsed, min, max);
+    onChange(clamped);
+    setDraftVal(String(clamped));
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      commitDraft(draftVal);
+      setIsFocused(false);
+      e.currentTarget.blur();
+    } else if (e.key === 'Escape') {
+      setDraftVal(formattedPropValue);
+      setIsFocused(false);
+      e.currentTarget.blur();
     }
   };
 
@@ -180,8 +219,18 @@ export function NumericInput({
         id={id}
         type={mode === 'tel' ? 'tel' : 'text'}
         inputMode={inputMode}
-        value={localVal}
+        value={displayVal}
+        onFocus={(e) => {
+          setIsFocused(true);
+          setDraftVal(formattedPropValue);
+          e.currentTarget.select();
+        }}
         onChange={(e) => handleChange(e.target.value)}
+        onBlur={() => {
+          commitDraft(draftVal);
+          setIsFocused(false);
+        }}
+        onKeyDown={handleKeyDown}
         placeholder={placeholder}
         disabled={disabled}
         step={step}

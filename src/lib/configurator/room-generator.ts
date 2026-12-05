@@ -428,6 +428,33 @@ export const ROOM_PRESETS: RoomPreset[] = [
   },
 ];
 
+/**
+ * Returns a sensible initial room preset that already populates non-zero defaults
+ * for the requested discipline (e.g. bathroom for plumbing, living room for electrical/HVAC).
+ */
+export function getDefaultPresetForDiscipline(
+  discipline: Discipline,
+  presets: RoomPreset[] = ROOM_PRESETS
+): RoomPreset {
+  if (discipline === 'fontaneria') {
+    return (
+      presets.find((p) => p.id === 'viv-bano') ??
+      presets.find((p) => p.defaultPlumbing.waterPointsColdHot > 0) ??
+      presets[0]
+    );
+  }
+
+  if (discipline === 'climatizacion') {
+    return (
+      presets.find((p) => p.id === 'viv-salon') ??
+      presets.find((p) => p.defaultHvac.splitUnits > 0) ??
+      presets[0]
+    );
+  }
+
+  return presets.find((p) => p.id === 'viv-salon') ?? presets[0];
+}
+
 // ── LÓGICA DE CONMUTACIÓN ELÉCTRICA AUTOMÁTICA ──────────────────────────────
 
 export interface SwitchingResult {

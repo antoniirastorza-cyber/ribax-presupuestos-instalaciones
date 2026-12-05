@@ -182,6 +182,7 @@ export function AppShell() {
         setEstimate(loaded);
       } catch (err) {
         console.error('Error al inicializar repositorio local:', err);
+        setEstimate((prev) => prev ?? createEmptyEstimate());
         setSaveStatus('error');
       } finally {
         setIsLoading(false);

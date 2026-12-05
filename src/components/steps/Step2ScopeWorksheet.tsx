@@ -35,12 +35,20 @@ import type {
 import { formatCurrency } from '../../lib/math/money';
 import { recalculateEstimateFinancials } from '../../lib/math/pricing-ladder';
 import {
+  appendChapterToEstimate,
+  DEFAULT_CHAPTER_NAMES,
+} from '../../lib/chapters/chapter-helpers';
+import {
   BUILTIN_ASSEMBLIES,
   expandParametricAssembly,
 } from '../../lib/math/assembly-expansion';
 import { LocalMaterialRepository } from '../../services/storage/local-repository';
 import { getBuildingLocations } from '../../lib/configurator/building-structure';
 import { TariffImporterModal } from '../modals/TariffImporterModal';
+import {
+  ImportMeasurementDocModal,
+  type ImportMeasurementApplyPayload,
+} from '../modals/ImportMeasurementDocModal';
 import { NormativaAssistantsModal, type NormativaMode } from '../modals/NormativaAssistantsModal';
 import { RoomConfiguratorModal } from '../modals/RoomConfiguratorModal';
 import { PlanBlueprintAnalyzerModal } from '../modals/PlanBlueprintAnalyzerModal';
@@ -70,6 +78,12 @@ export function Step2ScopeWorksheet({
   const [expandedChapters, setExpandedChapters] = useState<Record<string, boolean>>({});
   const [expandedZones, setExpandedZones] = useState<Record<string, boolean>>({});
   const [isImporterOpen, setIsImporterOpen] = useState(false);
+  const [isMeasurementModalOpen, setIsMeasurementModalOpen] = useState(false);
+  const [customChapterModalOpen, setCustomChapterModalOpen] = useState(false);
+  const [customChapterName, setCustomChapterName] = useState('');
+  const [customChapterDiscipline, setCustomChapterDiscipline] =
+    useState<Discipline>('general');
+  const [openKitMenuChapterId, setOpenKitMenuChapterId] = useState<string | null>(null);
   const [isBlueprintModalOpen, setIsBlueprintModalOpen] = useState(false);
   const [isCloneModalOpen, setIsCloneModalOpen] = useState(false);
   const [machineryModalState, setMachineryModalState] = useState<{
@@ -116,19 +130,6 @@ export function Step2ScopeWorksheet({
     [estimate.project.buildingStructure]
   );
 
-  // Initialize all chapters as expanded on first load
-  useEffect(() => {
-    if (estimate.chapters.length > 0) {
-      setExpandedChapters((prev) => {
-        const next = { ...prev };
-        for (const c of estimate.chapters) {
-          if (next[c.id] === undefined) next[c.id] = true;
-        }
-        return next;
-      });
-    }
-  }, [estimate.chapters]);
-
   // Search materials in IndexedDB when catalog search term changes
   useEffect(() => {
     async function doSearch() {
@@ -142,14 +143,6 @@ export function Step2ScopeWorksheet({
     }
     doSearch();
   }, [catalogSearchTerm]);
-
-  // Recompute chapter and global totals using shared Decimal recalculator
-  const recalculateEstimate = (chapters: Chapter[]): Estimate => {
-    return recalculateEstimateFinancials({
-      ...estimate,
-      chapters,
-    });
-  };
 
   // Group items by Zone for the "Ver por Estancias / Zonas" view
   const itemsByZone = useMemo(() => {
@@ -167,11 +160,11 @@ export function Step2ScopeWorksheet({
     return map;
   }, [estimate.chapters]);
 
-  // Toggle chapter accordion
+  // Toggle chapter accordion (chapters default to expanded when state is undefined)
   const toggleChapter = (chapterId: string) => {
     setExpandedChapters((prev) => ({
       ...prev,
-      [chapterId]: !prev[chapterId],
+      [chapterId]: prev[chapterId] === false ? true : false,
     }));
   };
 
@@ -183,28 +176,24 @@ export function Step2ScopeWorksheet({
     }));
   };
 
-  // Add Chapter
-  const handleAddChapter = (discipline: Discipline) => {
-    const disciplineNames: Record<Discipline, string> = {
-      electricidad: 'Instalación Eléctrica e Iluminación (REBT)',
-      fontaneria: 'Fontanería, Evacuación y ACS (CTE DB-HS)',
-      climatizacion: 'Climatización, Ventilación y Aerotermia (RITE)',
-      general: 'Partidas Generales y Medios Auxiliares',
-    };
+  // Add Chapter (functional update avoids stale closures in rapid or initial clicks)
+  const handleAddChapter = (discipline: Discipline, customName?: string) => {
+    const displayName =
+      (customName || '').trim() || DEFAULT_CHAPTER_NAMES[discipline] || 'Nuevo Capítulo';
+    onUpdateEstimate(
+      (prev) => appendChapterToEstimate(prev, { discipline, customName }).estimate
+    );
+    setViewMode('chapters');
+    setImportNotification(`Capítulo "${displayName}" añadido correctamente.`);
+  };
 
-    const count = estimate.chapters.length + 1;
-    const newChapter: Chapter = {
-      id: `chap-${Date.now()}`,
-      code: `C${count < 10 ? '0' : ''}${count}`,
-      name: disciplineNames[discipline] || 'Nuevo Capítulo',
-      discipline,
-      items: [],
-      subtotalCost: 0,
-      subtotalPrice: 0,
-    };
-
-    const updatedChapters = [...estimate.chapters, newChapter];
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+  const handleConfirmCustomChapter = () => {
+    const trimmed = customChapterName.trim();
+    if (!trimmed) return;
+    handleAddChapter(customChapterDiscipline, trimmed);
+    setCustomChapterModalOpen(false);
+    setCustomChapterName('');
+    setCustomChapterDiscipline('general');
   };
 
   // Delete Chapter
@@ -212,42 +201,54 @@ export function Step2ScopeWorksheet({
     if (typeof window !== 'undefined' && !window.confirm('¿Seguro que deseas eliminar este capítulo y todas sus partidas?')) {
       return;
     }
-    const updatedChapters = estimate.chapters.filter((c) => c.id !== chapterId);
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.filter((c) => c.id !== chapterId),
+      })
+    );
   };
 
   // Add Manual Item
   const handleAddManualItem = (chapterId: string, initialZone?: string) => {
-    const targetChap = estimate.chapters.find((c) => c.id === chapterId);
-    if (!targetChap) return;
+    onUpdateEstimate((prev) => {
+      const targetChap = prev.chapters.find((c) => c.id === chapterId);
+      if (!targetChap) return prev;
 
-    const defaultLoc = buildingLocations[0];
-    const itemNum = targetChap.items.length + 1;
-    const newItem: LineItem = {
-      id: `item-${Date.now()}`,
-      code: `${targetChap.code}.${itemNum < 10 ? '0' : ''}${itemNum}`,
-      name: 'Nueva partida de obra',
-      description: '',
-      unit: 'ud',
-      quantity: 1,
-      unitCost: 0,
-      unitPrice: 0,
-      totalCost: 0,
-      totalPrice: 0,
-      discipline: targetChap.discipline,
-      zone: initialZone || '',
-      levelId: defaultLoc?.levelId,
-      levelName: defaultLoc?.levelName,
-      unitId: defaultLoc?.unitId,
-      unitName: defaultLoc?.unitName,
-      locationPath: initialZone ? `${defaultLoc?.path ? `${defaultLoc.path} › ` : ''}${initialZone}` : defaultLoc?.path,
-      components: [],
-    };
+      const defaultLoc = buildingLocations[0];
+      const itemNum = targetChap.items.length + 1;
+      const rand = Math.random().toString(36).slice(2, 6);
+      const newItem: LineItem = {
+        id: `item-${Date.now()}-${rand}`,
+        code: `${targetChap.code}.${itemNum < 10 ? '0' : ''}${itemNum}`,
+        name: 'Nueva partida de obra',
+        description: '',
+        unit: 'ud',
+        quantity: 1,
+        unitCost: 0,
+        unitPrice: 0,
+        totalCost: 0,
+        totalPrice: 0,
+        discipline: targetChap.discipline,
+        zone: initialZone || '',
+        levelId: defaultLoc?.levelId,
+        levelName: defaultLoc?.levelName,
+        unitId: defaultLoc?.unitId,
+        unitName: defaultLoc?.unitName,
+        locationPath: initialZone
+          ? `${defaultLoc?.path ? `${defaultLoc.path} › ` : ''}${initialZone}`
+          : defaultLoc?.path,
+        components: [],
+      };
 
-    const updatedChapters = estimate.chapters.map((c) =>
-      c.id === chapterId ? { ...c, items: [...c.items, newItem] } : c
-    );
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+      const updatedChapters = prev.chapters.map((c) =>
+        c.id === chapterId ? { ...c, items: [...c.items, newItem] } : c
+      );
+      return recalculateEstimateFinancials({
+        ...prev,
+        chapters: updatedChapters,
+      });
+    });
   };
 
   // Open Parametric Kit Modal
@@ -267,63 +268,86 @@ export function Step2ScopeWorksheet({
     if (!selectedAssembly || !assemblyTargetChapterId) return;
 
     const expanded = expandParametricAssembly(selectedAssembly, assemblyParams);
-    const targetChap = estimate.chapters.find((c) => c.id === assemblyTargetChapterId);
-    if (!targetChap) return;
-
     const defaultLoc = buildingLocations[0];
-    const itemNum = targetChap.items.length + 1;
-    const newItem: LineItem = {
-      id: `item-${Date.now()}`,
-      code: `${targetChap.code}.${itemNum < 10 ? '0' : ''}${itemNum}`,
-      name: selectedAssembly.name,
-      description: `${selectedAssembly.description} (Kits con parámetros: ${Object.entries(assemblyParams)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(', ')})`,
-      unit: 'ud',
-      quantity: assemblyQuantity,
-      unitCost: expanded.totalUnitCost,
-      unitPrice: 0,
-      totalCost: 0,
-      totalPrice: 0,
-      discipline: selectedAssembly.discipline,
-      zone: '',
-      levelId: defaultLoc?.levelId,
-      levelName: defaultLoc?.levelName,
-      unitId: defaultLoc?.unitId,
-      unitName: defaultLoc?.unitName,
-      locationPath: defaultLoc?.path,
-      components: expanded.components,
-      parametricAssemblyId: selectedAssembly.id,
-    };
+    const targetAssembly = selectedAssembly;
+    const targetChapterId = assemblyTargetChapterId;
+    const paramsSnapshot = { ...assemblyParams };
+    const qtySnapshot = assemblyQuantity;
 
-    const updatedChapters = estimate.chapters.map((c) =>
-      c.id === assemblyTargetChapterId ? { ...c, items: [...c.items, newItem] } : c
-    );
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    onUpdateEstimate((prev) => {
+      const targetChap = prev.chapters.find((c) => c.id === targetChapterId);
+      if (!targetChap) return prev;
+
+      const itemNum = targetChap.items.length + 1;
+      const newItem: LineItem = {
+        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        code: `${targetChap.code}.${itemNum < 10 ? '0' : ''}${itemNum}`,
+        name: targetAssembly.name,
+        description: `${targetAssembly.description} (Kits con parámetros: ${Object.entries(paramsSnapshot)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', ')})`,
+        unit: 'ud',
+        quantity: qtySnapshot,
+        unitCost: expanded.totalUnitCost,
+        unitPrice: 0,
+        totalCost: 0,
+        totalPrice: 0,
+        discipline: targetAssembly.discipline,
+        zone: '',
+        levelId: defaultLoc?.levelId,
+        levelName: defaultLoc?.levelName,
+        unitId: defaultLoc?.unitId,
+        unitName: defaultLoc?.unitName,
+        locationPath: defaultLoc?.path,
+        components: expanded.components,
+        parametricAssemblyId: targetAssembly.id,
+      };
+
+      const updatedChapters = prev.chapters.map((c) =>
+        c.id === targetChapterId ? { ...c, items: [...c.items, newItem] } : c
+      );
+      return recalculateEstimateFinancials({
+        ...prev,
+        chapters: updatedChapters,
+      });
+    });
 
     setSelectedAssembly(null);
     setAssemblyTargetChapterId(null);
   };
 
   const handleDeleteItem = (chapterId: string, itemId: string) => {
-    const updatedChapters = estimate.chapters.map((c) =>
-      c.id === chapterId ? { ...c, items: c.items.filter((it) => it.id !== itemId) } : c
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) =>
+          c.id === chapterId ? { ...c, items: c.items.filter((it) => it.id !== itemId) } : c
+        ),
+      })
     );
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+  };
+
+  const handleUpdateItemFields = (
+    chapterId: string,
+    itemId: string,
+    patch: Partial<LineItem>
+  ) => {
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) => {
+          if (c.id !== chapterId) return c;
+          return {
+            ...c,
+            items: c.items.map((it) => (it.id === itemId ? { ...it, ...patch } : it)),
+          };
+        }),
+      })
+    );
   };
 
   const handleUpdateItemField = (chapterId: string, itemId: string, field: string, value: unknown) => {
-    const updatedChapters = estimate.chapters.map((c) => {
-      if (c.id !== chapterId) return c;
-      return {
-        ...c,
-        items: c.items.map((it) => {
-          if (it.id !== itemId) return it;
-          return { ...it, [field]: value };
-        }),
-      };
-    });
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    handleUpdateItemFields(chapterId, itemId, { [field]: value } as Partial<LineItem>);
   };
 
   // Add material from Catalog Search to active line item
@@ -332,7 +356,7 @@ export function Step2ScopeWorksheet({
     const { chapterId, itemId } = activeItemForMaterial;
 
     const newComponent: BreakdownComponent = {
-      id: `comp-${Date.now()}`,
+      id: `comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       resourceId: resource.id,
       resourceName: resource.name,
       kind: resource.kind,
@@ -342,35 +366,42 @@ export function Step2ScopeWorksheet({
       totalCost: resource.costPrice,
     };
 
-    const updatedChapters = estimate.chapters.map((c) => {
-      if (c.id !== chapterId) return c;
-      return {
-        ...c,
-        items: c.items.map((it) => {
-          if (it.id !== itemId) return it;
-          return { ...it, components: [...it.components, newComponent] };
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) => {
+          if (c.id !== chapterId) return c;
+          return {
+            ...c,
+            items: c.items.map((it) =>
+              it.id === itemId ? { ...it, components: [...it.components, newComponent] } : it
+            ),
+          };
         }),
-      };
-    });
-
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+      })
+    );
     setActiveItemForMaterial(null);
     setCatalogSearchTerm('');
   };
 
   // Delete component from breakdown
   const handleDeleteComponent = (chapterId: string, itemId: string, compId: string) => {
-    const updatedChapters = estimate.chapters.map((c) => {
-      if (c.id !== chapterId) return c;
-      return {
-        ...c,
-        items: c.items.map((it) => {
-          if (it.id !== itemId) return it;
-          return { ...it, components: it.components.filter((comp) => comp.id !== compId) };
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) => {
+          if (c.id !== chapterId) return c;
+          return {
+            ...c,
+            items: c.items.map((it) =>
+              it.id === itemId
+                ? { ...it, components: it.components.filter((comp) => comp.id !== compId) }
+                : it
+            ),
+          };
         }),
-      };
-    });
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+      })
+    );
   };
 
   // Apply REBT calculation to active line item
@@ -378,19 +409,22 @@ export function Step2ScopeWorksheet({
     if (!normativaModal?.targetItemId) return;
     const targetId = normativaModal.targetItemId;
 
-    const updatedChapters = estimate.chapters.map((c) => ({
-      ...c,
-      items: c.items.map((it) => {
-        if (it.id !== targetId) return it;
-        return {
-          ...it,
-          normativeReference: `REBT ITC-BT-19 (${data.sectionMm2}mm²)`,
-          description: `${it.description}\n[Cálculo REBT: ${data.descriptionNote}]`,
-        };
-      }),
-    }));
-
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) => ({
+          ...c,
+          items: c.items.map((it) => {
+            if (it.id !== targetId) return it;
+            return {
+              ...it,
+              normativeReference: `REBT ITC-BT-19 (${data.sectionMm2}mm²)`,
+              description: `${it.description}\n[Cálculo REBT: ${data.descriptionNote}]`,
+            };
+          }),
+        })),
+      })
+    );
   };
 
   // Apply CTE calculation to active line item
@@ -398,63 +432,71 @@ export function Step2ScopeWorksheet({
     if (!normativaModal?.targetItemId) return;
     const targetId = normativaModal.targetItemId;
 
-    const updatedChapters = estimate.chapters.map((c) => ({
-      ...c,
-      items: c.items.map((it) => {
-        if (it.id !== targetId) return it;
-        return {
-          ...it,
-          normativeReference: `CTE DB-HS 4 (${data.commercialName})`,
-          description: `${it.description}\n[Dimensionado CTE: ${data.descriptionNote}]`,
-        };
-      }),
-    }));
-
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) => ({
+          ...c,
+          items: c.items.map((it) => {
+            if (it.id !== targetId) return it;
+            return {
+              ...it,
+              normativeReference: `CTE DB-HS 4 (${data.commercialName})`,
+              description: `${it.description}\n[Dimensionado CTE: ${data.descriptionNote}]`,
+            };
+          }),
+        })),
+      })
+    );
   };
 
   // Add room items from RoomConfiguratorModal
   const handleAddRoomConfiguredItems = (chapterId: string, items: LineItem[]) => {
-    const updatedChapters = estimate.chapters.map((c) => {
-      if (c.id !== chapterId) return c;
-      return {
-        ...c,
-        items: [...c.items, ...items],
-      };
-    });
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) =>
+          c.id === chapterId ? { ...c, items: [...c.items, ...items] } : c
+        ),
+      })
+    );
     setImportNotification(`¡Éxito! Se han incorporado ${items.length} partidas para la estancia seleccionada.`);
   };
 
   // Insert Machinery / Auxiliary Means item (creates general chapter if targetChapterId === null)
   const handleInsertMachineryItem = (targetChapterId: string | null, item: LineItem) => {
-    let updatedChapters: Chapter[];
-    if (targetChapterId) {
-      updatedChapters = estimate.chapters.map((c) =>
-        c.id === targetChapterId ? { ...c, items: [...c.items, item] } : c
-      );
-    } else {
-      const existingGeneral = estimate.chapters.find((c) => c.discipline === 'general');
-      if (existingGeneral) {
-        updatedChapters = estimate.chapters.map((c) =>
-          c.id === existingGeneral.id ? { ...c, items: [...c.items, item] } : c
+    onUpdateEstimate((prev) => {
+      let updatedChapters: Chapter[];
+      if (targetChapterId) {
+        updatedChapters = prev.chapters.map((c) =>
+          c.id === targetChapterId ? { ...c, items: [...c.items, item] } : c
         );
       } else {
-        const count = estimate.chapters.length + 1;
-        const newGeneralChapter: Chapter = {
-          id: `chap-gen-${Date.now()}`,
-          code: `C${count < 10 ? '0' : ''}${count}`,
-          name: 'Partidas Generales y Medios Auxiliares',
-          discipline: 'general',
-          items: [item],
-          subtotalCost: 0,
-          subtotalPrice: 0,
-        };
-        updatedChapters = [...estimate.chapters, newGeneralChapter];
+        const existingGeneral = prev.chapters.find((c) => c.discipline === 'general');
+        if (existingGeneral) {
+          updatedChapters = prev.chapters.map((c) =>
+            c.id === existingGeneral.id ? { ...c, items: [...c.items, item] } : c
+          );
+        } else {
+          const count = prev.chapters.length + 1;
+          const newGeneralChapter: Chapter = {
+            id: `chap-gen-${Date.now()}`,
+            code: `C${count < 10 ? '0' : ''}${count}`,
+            name: 'Partidas Generales y Medios Auxiliares',
+            discipline: 'general',
+            items: [item],
+            subtotalCost: 0,
+            subtotalPrice: 0,
+          };
+          updatedChapters = [...prev.chapters, newGeneralChapter];
+        }
       }
-    }
 
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+      return recalculateEstimateFinancials({
+        ...prev,
+        chapters: updatedChapters,
+      });
+    });
     setImportNotification(
       `Maquinaria / medio auxiliar "${item.name}" añadido en Equipos / Otros.`
     );
@@ -462,10 +504,14 @@ export function Step2ScopeWorksheet({
 
   // Insert CGMP item into electrical chapter
   const handleInsertCgmpItem = (chapterId: string, item: LineItem) => {
-    const updatedChapters = estimate.chapters.map((c) =>
-      c.id === chapterId ? { ...c, items: [...c.items, item] } : c
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((c) =>
+          c.id === chapterId ? { ...c, items: [...c.items, item] } : c
+        ),
+      })
     );
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
     setImportNotification(
       `Cuadro General "${item.name}" insertado (REBT ITC-BT-17).`
     );
@@ -473,64 +519,141 @@ export function Step2ScopeWorksheet({
 
   // Import items from Blueprint Analyzer
   const handleImportBlueprintItems = (itemsByChapter: Record<string, LineItem[]>) => {
-    let totalImported = 0;
-    const updatedChapters = estimate.chapters.map((chap) => {
-      const toAdd = itemsByChapter[chap.id];
-      if (toAdd && toAdd.length > 0) {
-        totalImported += toAdd.length;
-        return {
-          ...chap,
-          items: [...chap.items, ...toAdd],
-        };
-      }
-      return chap;
-    });
-
-    onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+    const totalImported = Object.values(itemsByChapter).reduce(
+      (sum, list) => sum + list.length,
+      0
+    );
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials({
+        ...prev,
+        chapters: prev.chapters.map((chap) => {
+          const toAdd = itemsByChapter[chap.id];
+          return toAdd && toAdd.length > 0
+            ? { ...chap, items: [...chap.items, ...toAdd] }
+            : chap;
+        }),
+      })
+    );
     setImportNotification(`¡Éxito! Se han importado ${totalImported} partidas técnicas analizadas del plano.`);
+  };
+
+  // Import structured measurement chapters (Excel / CSV / PDF) + Labor Only mode
+  const handleImportMeasurement = (payload: ImportMeasurementApplyPayload) => {
+    onUpdateEstimate((prev) =>
+      recalculateEstimateFinancials(
+        {
+          ...prev,
+          chapters: payload.replaceExisting
+            ? payload.chapters
+            : [...prev.chapters, ...payload.chapters],
+        },
+        {
+          clientSuppliedMaterials: payload.laborOnlyMode
+            ? true
+            : prev.financials.clientSuppliedMaterials,
+          laborOnlyMode: payload.laborOnlyMode,
+          vatType: payload.applyIsp0 ? 'isp_0' : prev.financials.vatType,
+        }
+      )
+    );
+
+    const expandedPatch: Record<string, boolean> = {};
+    for (const ch of payload.chapters) {
+      expandedPatch[ch.id] = true;
+    }
+    setExpandedChapters((prev) => ({ ...prev, ...expandedPatch }));
+    setImportNotification(payload.summaryText);
   };
 
   return (
     <div className="max-w-7xl mx-auto py-8 px-4 sm:px-6 space-y-8">
-      {/* Barra de Acciones Superior */}
-      <div className="bg-card text-card-foreground border border-border rounded-xl p-5 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Layers className="w-5 h-5 text-primary" />
-            <h1 className="text-xl font-bold">Paso 2: Mediciones y Capítulos (FIEBDC-3)</h1>
+      {/* Barra de Acciones Superior (2 niveles responsive sin desbordamiento) */}
+      <div className="bg-card text-card-foreground border border-border rounded-xl p-5 shadow-xs flex flex-col gap-4 overflow-hidden">
+        {/* Nivel 1: Título + Acciones principales */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 min-w-0">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Layers className="w-5 h-5 text-primary shrink-0" />
+              <h1 className="text-lg sm:text-xl font-bold">
+                Paso 2: Mediciones y Capítulos (FIEBDC-3)
+              </h1>
+            </div>
+            <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
+              Estructura por capítulos o estancias, inserta kits paramétricos, importa mediciones o analiza planos con Gemini.
+            </p>
           </div>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Estructura por capítulos o estancias, inserta kits paramétricos, duplica a otras viviendas o analiza planos técnicos con IA de Gemini.
-          </p>
-        </div>
 
-        {/* Botones de Cabecera */}
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {/* Botón Duplicar a otra Vivienda / Local (si el edificio tiene > 1 unidad) */}
-          {buildingLocations.length > 1 && (
+          {/* Acciones principales a la derecha */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setIsCloneModalOpen(true)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-border bg-card hover:bg-muted text-xs sm:text-sm font-semibold transition-colors shadow-2xs"
-              title="Duplicar partidas de un piso o local a otra vivienda del edificio"
+              onClick={() => setShowAmounts((prev) => !prev)}
+              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors shadow-2xs ${
+                !showAmounts
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-400 font-bold'
+                  : 'border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground'
+              }`}
+              title={
+                showAmounts
+                  ? 'Activar modo toma de datos / piezas en obra (ocultar importes en €)'
+                  : 'Mostrar importes económicos en €'
+              }
             >
-              <Copy className="w-4 h-4 text-primary" />
-              <span>
-                {estimate.project.buildingStructure?.propertyType === 'commercial_industrial'
-                  ? 'Duplicar a otra Dependencia'
-                  : 'Duplicar a otra Vivienda / Local'}
-              </span>
+              {!showAmounts ? (
+                <>
+                  <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                  <span>Modo: Solo Mediciones</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="w-4 h-4" />
+                  <span>Mostrar Importes (€)</span>
+                </>
+              )}
             </button>
-          )}
+
+            <button
+              type="button"
+              onClick={onNextStep}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs sm:text-sm font-semibold hover:opacity-90 transition-opacity shadow-xs"
+            >
+              <span>Siguiente: Márgenes</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Nivel 2: Herramientas auxiliares limpiamente envueltas */}
+        <div className="pt-3 border-t border-border/70 flex flex-wrap items-center gap-2 min-w-0">
+          {/* Botón Importar Medición (Excel / PDF) */}
+          <button
+            type="button"
+            onClick={() => setIsMeasurementModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-800 dark:text-sky-300 text-xs font-semibold transition-colors shadow-2xs"
+            title="Importar medición de obra desde Excel, CSV o PDF con horas y modo Solo Mano de Obra"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+            <span>Importar Medición (Excel / PDF)</span>
+          </button>
+
+          {/* Botón Importar Tarifa */}
+          <button
+            type="button"
+            onClick={() => setIsImporterOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-semibold transition-colors shadow-2xs"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-500" />
+            <span>Importar Tarifa</span>
+          </button>
 
           {/* Botón Lector de Planos Gemini */}
           <button
             type="button"
             onClick={() => setIsBlueprintModalOpen(true)}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-primary/30 bg-primary/10 hover:bg-primary/20 text-xs sm:text-sm font-semibold text-primary transition-colors shadow-2xs"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-primary/30 bg-primary/10 hover:bg-primary/20 text-xs font-semibold text-primary transition-colors shadow-2xs"
             title="Analizar plano o esquema unifilar con IA multimodal de Gemini"
           >
-            <Sparkles className="w-4 h-4 text-primary" />
+            <Sparkles className="w-3.5 h-3.5 text-primary" />
             <span>Analizar Plano (IA)</span>
           </button>
 
@@ -543,60 +666,29 @@ export function Step2ScopeWorksheet({
                 initialChapterId: estimate.chapters[0]?.id ?? null,
               })
             }
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/20 text-purple-700 dark:text-purple-300 text-xs sm:text-sm font-semibold transition-colors shadow-2xs"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/20 text-purple-700 dark:text-purple-300 text-xs font-semibold transition-colors shadow-2xs"
             title="Añadir alquiler de maquinaria, medios auxiliares o contenedores (Equipos / Otros)"
           >
-            <Wrench className="w-4 h-4" />
+            <Wrench className="w-3.5 h-3.5" />
             <span>+ Maquinaria / Medios</span>
           </button>
 
-          {/* Botón Importar Tarifa */}
-          <button
-            type="button"
-            onClick={() => setIsImporterOpen(true)}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-border bg-card hover:bg-muted text-xs sm:text-sm font-semibold transition-colors shadow-2xs"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-500" />
-            <span>Importar Tarifa</span>
-          </button>
-
-          {/* Modo Ocultar Importes / Solo Mediciones */}
-          <button
-            type="button"
-            onClick={() => setShowAmounts((prev) => !prev)}
-            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-semibold transition-colors shadow-2xs ${
-              !showAmounts
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-400 font-bold'
-                : 'border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground'
-            }`}
-            title={
-              showAmounts
-                ? 'Activar modo toma de datos / piezas en obra (ocultar importes en €)'
-                : 'Mostrar importes económicos en €'
-            }
-          >
-            {!showAmounts ? (
-              <>
-                <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                <span>Modo: Solo Mediciones</span>
-              </>
-            ) : (
-              <>
-                <Eye className="w-4 h-4" />
-                <span>Mostrar Importes (€)</span>
-              </>
-            )}
-          </button>
-
-          {/* Botón Siguiente */}
-          <button
-            type="button"
-            onClick={onNextStep}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs sm:text-sm font-semibold hover:opacity-90 transition-opacity shadow-xs"
-          >
-            <span>Siguiente: Márgenes</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
+          {/* Botón Duplicar a otra Vivienda / Local (si el edificio tiene > 1 unidad) */}
+          {buildingLocations.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setIsCloneModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-semibold transition-colors shadow-2xs"
+              title="Duplicar partidas de un piso o local a otra vivienda del edificio"
+            >
+              <Copy className="w-3.5 h-3.5 text-primary" />
+              <span>
+                {estimate.project.buildingStructure?.propertyType === 'commercial_industrial'
+                  ? 'Duplicar a otra Dependencia'
+                  : 'Duplicar a otra Vivienda / Local'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -725,6 +817,18 @@ export function Step2ScopeWorksheet({
               <Flame className="w-3.5 h-3.5" />
               <span>+ Climatización</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCustomChapterName('');
+                setCustomChapterDiscipline('general');
+                setCustomChapterModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5 text-primary" />
+              <span>+ Capítulo manual / Otros</span>
+            </button>
           </div>
         )}
       </div>
@@ -769,6 +873,18 @@ export function Step2ScopeWorksheet({
                   <PackagePlus className="w-3.5 h-3.5" />
                   Añadir Capítulo Climatización (RITE)
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomChapterName('');
+                    setCustomChapterDiscipline('general');
+                    setCustomChapterModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-card hover:bg-muted text-foreground border border-border text-xs font-semibold transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5 text-primary" />
+                  + Capítulo manual / Otros
+                </button>
               </div>
             </div>
           ) : (
@@ -777,9 +893,9 @@ export function Step2ScopeWorksheet({
               const isExpanded = expandedChapters[chapter.id] !== false;
 
               return (
-                <div key={chapter.id} className="bg-card border border-border rounded-xl shadow-xs overflow-hidden">
+                <div key={chapter.id} className="bg-card border border-border rounded-xl shadow-xs">
                   {/* CABECERA DE CAPÍTULO TOTALMENTE RESPONSIVE SIN COMPRESIÓN VERTICAL */}
-                  <div className="p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-muted/20 border-b border-border">
+                  <div className="p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-muted/20 border-b border-border rounded-t-xl">
                     {/* Bloque Izquierdo: Icono, Código, Título y Badge */}
                     <div
                       onClick={() => toggleChapter(chapter.id)}
@@ -873,6 +989,12 @@ export function Step2ScopeWorksheet({
                       <div className="relative group">
                         <button
                           type="button"
+                          onClick={() =>
+                            setOpenKitMenuChapterId((curr) =>
+                              curr === chapter.id ? null : chapter.id
+                            )
+                          }
+                          aria-expanded={openKitMenuChapterId === chapter.id}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-card hover:bg-muted border border-border text-foreground text-xs font-semibold transition-colors"
                         >
                           <Sliders className="w-3.5 h-3.5 text-primary" />
@@ -881,7 +1003,13 @@ export function Step2ScopeWorksheet({
                         </button>
 
                         {/* Dropdown de Kits */}
-                        <div className="absolute right-0 top-full mt-1 w-64 p-2 bg-popover text-popover-foreground border border-border rounded-xl shadow-lg hidden group-hover:block z-20 animate-in fade-in-50">
+                        <div
+                          className={`absolute right-0 top-full mt-1 w-64 p-2 bg-popover text-popover-foreground border border-border rounded-xl shadow-lg z-20 animate-in fade-in-50 ${
+                            openKitMenuChapterId === chapter.id
+                              ? 'block'
+                              : 'hidden group-hover:block'
+                          }`}
+                        >
                           <div className="text-[11px] font-semibold text-muted-foreground uppercase px-2 py-1">
                             Selecciona un Kit Paramétrico
                           </div>
@@ -889,7 +1017,10 @@ export function Step2ScopeWorksheet({
                             <button
                               key={kit.id}
                               type="button"
-                              onClick={() => handleOpenKitModal(chapter.id, kit)}
+                              onClick={() => {
+                                setOpenKitMenuChapterId(null);
+                                handleOpenKitModal(chapter.id, kit);
+                              }}
                               className="w-full text-left p-2 rounded-lg hover:bg-muted text-xs transition-colors block"
                             >
                               <span className="font-semibold block">{kit.name}</span>
@@ -1229,22 +1360,21 @@ export function Step2ScopeWorksheet({
                                               onChange={(e) => {
                                                 const loc = buildingLocations.find((l) => l.unitId === e.target.value);
                                                 if (loc) {
-                                                  handleUpdateItemField(chapter.id, item.id, 'unitId', loc.unitId);
-                                                  handleUpdateItemField(chapter.id, item.id, 'unitName', loc.unitName);
-                                                  handleUpdateItemField(chapter.id, item.id, 'levelId', loc.levelId);
-                                                  handleUpdateItemField(chapter.id, item.id, 'levelName', loc.levelName);
-                                                  handleUpdateItemField(
-                                                    chapter.id,
-                                                    item.id,
-                                                    'locationPath',
-                                                    `${loc.path}${item.zone ? ` › ${item.zone}` : ''}`
-                                                  );
+                                                  handleUpdateItemFields(chapter.id, item.id, {
+                                                    unitId: loc.unitId,
+                                                    unitName: loc.unitName,
+                                                    levelId: loc.levelId,
+                                                    levelName: loc.levelName,
+                                                    locationPath: `${loc.path}${item.zone ? ` › ${item.zone}` : ''}`,
+                                                  });
                                                 } else {
-                                                  handleUpdateItemField(chapter.id, item.id, 'unitId', undefined);
-                                                  handleUpdateItemField(chapter.id, item.id, 'unitName', undefined);
-                                                  handleUpdateItemField(chapter.id, item.id, 'levelId', undefined);
-                                                  handleUpdateItemField(chapter.id, item.id, 'levelName', undefined);
-                                                  handleUpdateItemField(chapter.id, item.id, 'locationPath', undefined);
+                                                  handleUpdateItemFields(chapter.id, item.id, {
+                                                    unitId: undefined,
+                                                    unitName: undefined,
+                                                    levelId: undefined,
+                                                    levelName: undefined,
+                                                    locationPath: undefined,
+                                                  });
                                                 }
                                               }}
                                               className="text-[11px] bg-transparent font-medium focus:outline-none max-w-[140px] truncate"
@@ -1392,6 +1522,16 @@ export function Step2ScopeWorksheet({
               <p className="text-xs text-muted-foreground max-w-md mx-auto">
                 Asigna el campo "Estancia" o la ubicación en las partidas, o utiliza el botón "Configurar Estancia" dentro de un capítulo para agrupar automáticamente los elementos por habitación o local.
               </p>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('chapters')}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition-opacity shadow-xs"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Ir a Capítulos para añadir partidas</span>
+                </button>
+              </div>
             </div>
           ) : (
             Array.from(itemsByZone.entries()).map(([zoneName, zoneItems]) => {
@@ -1541,19 +1681,21 @@ export function Step2ScopeWorksheet({
           chapters={estimate.chapters}
           locations={buildingLocations}
           onCloneSuccess={(clonedByChap) => {
-            let totalCount = 0;
-            const updatedChapters = estimate.chapters.map((chap) => {
-              const toAdd = clonedByChap[chap.id];
-              if (toAdd && toAdd.length > 0) {
-                totalCount += toAdd.length;
-                return {
-                  ...chap,
-                  items: [...chap.items, ...toAdd],
-                };
-              }
-              return chap;
-            });
-            onUpdateEstimate(() => recalculateEstimate(updatedChapters));
+            const totalCount = Object.values(clonedByChap).reduce(
+              (sum, list) => sum + list.length,
+              0
+            );
+            onUpdateEstimate((prev) =>
+              recalculateEstimateFinancials({
+                ...prev,
+                chapters: prev.chapters.map((chap) => {
+                  const toAdd = clonedByChap[chap.id];
+                  return toAdd && toAdd.length > 0
+                    ? { ...chap, items: [...chap.items, ...toAdd] }
+                    : chap;
+                }),
+              })
+            );
             setImportNotification(`¡Éxito! Se han duplicado ${totalCount} partidas a la nueva vivienda/unidad.`);
           }}
         />
@@ -1750,6 +1892,122 @@ export function Step2ScopeWorksheet({
             handleInsertCgmpItem(cgmpModalState.chapterId, item)
           }
         />
+      )}
+
+      {/* MODAL IMPORTADOR DE DOCUMENTOS DE MEDICIÓN (EXCEL / CSV / PDF) */}
+      <ImportMeasurementDocModal
+        isOpen={isMeasurementModalOpen}
+        onClose={() => setIsMeasurementModalOpen(false)}
+        estimate={estimate}
+        onApplyImport={handleImportMeasurement}
+      />
+
+      {/* MODAL ALTA DE CAPÍTULO MANUAL / PERSONALIZADO */}
+      {customChapterModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Crear capítulo personalizado"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md bg-card border border-border rounded-xl shadow-xl p-5 space-y-4 animate-in fade-in zoom-in-95">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-foreground">
+                  Nuevo Capítulo Manual / Personalizado
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Define cualquier capítulo a medida y asígnale un gremio principal.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCustomChapterModalOpen(false)}
+                className="p-1 rounded text-muted-foreground hover:text-foreground"
+                aria-label="Cerrar modal de capítulo manual"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="custom-chapter-name"
+                  className="text-xs font-semibold text-foreground block"
+                >
+                  Nombre del capítulo *
+                </label>
+                <input
+                  id="custom-chapter-name"
+                  type="text"
+                  value={customChapterName}
+                  onChange={(e) => setCustomChapterName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && customChapterName.trim()) {
+                      handleConfirmCustomChapter();
+                    }
+                  }}
+                  placeholder="ej. Albañilería auxiliar, Gas, Domótica..."
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                  autoFocus
+                />
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {['Albañilería auxiliar', 'Instalación de Gas', 'Domótica / KNX', 'Preinstalación Clima'].map(
+                    (preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCustomChapterName(preset)}
+                        className="px-2 py-0.5 rounded-md border border-border bg-muted/40 hover:bg-muted text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        {preset}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="custom-chapter-discipline"
+                  className="text-xs font-semibold text-foreground block"
+                >
+                  Disciplina / Gremio
+                </label>
+                <select
+                  id="custom-chapter-discipline"
+                  value={customChapterDiscipline}
+                  onChange={(e) => setCustomChapterDiscipline(e.target.value as Discipline)}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                >
+                  <option value="general">General / Otros Trabajos</option>
+                  <option value="electricidad">Electricidad (REBT)</option>
+                  <option value="fontaneria">Fontanería y Saneamiento (CTE)</option>
+                  <option value="climatizacion">Climatización / Calefacción (RITE)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+              <button
+                type="button"
+                onClick={() => setCustomChapterModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-border text-xs font-semibold hover:bg-muted"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!customChapterName.trim()}
+                onClick={handleConfirmCustomChapter}
+                className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 disabled:opacity-50 shadow-xs"
+              >
+                Crear Capítulo
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

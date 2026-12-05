@@ -18,6 +18,7 @@ import {
   getStatusLabel,
   sanitizePdfText,
   type ClientPdfOptions,
+  type InternalStudyPdfOptions,
   type PdfHeaderMeta,
 } from './pdf-data-builder';
 
@@ -74,14 +75,18 @@ function pctPdf(value: number | undefined): string {
 
 export function buildSafeFilename(
   referenceNumber: string,
-  suffix: 'Cliente' | 'Estudio_Interno' | 'Hoja_Obra' | 'Respaldo',
+  suffix: string,
   ext: 'pdf' | 'json' = 'pdf'
 ): string {
   const cleanRef = (referenceNumber || 'PRE-SIN-REF')
     .trim()
     .replace(/[^a-zA-Z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  return `${cleanRef || 'PRE-RIBAX'}_${suffix}.${ext}`;
+  const cleanSuffix = (suffix || 'Documento')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${cleanRef || 'PRE-RIBAX'}_${cleanSuffix || 'Documento'}.${ext}`;
 }
 
 function createBasePdf(): jsPDF {
@@ -414,6 +419,32 @@ export function generateClientEstimatePdf(
       : undefined,
     topBannerColor: COLORS.amber,
   });
+
+  // Banda informativa de Modalidad (Solo Mano de Obra) y/o Escenario
+  if (data.isLaborOnlyMode || data.scenarioInfo.contingencyPct > 0) {
+    const noticeParts: string[] = [];
+    if (data.isLaborOnlyMode) {
+      noticeParts.push(
+        'MODALIDAD: SOLO MANO DE OBRA (materiales suministrados por el cliente / contrata)'
+      );
+    }
+    if (data.scenarioInfo.contingencyPct > 0) {
+      noticeParts.push(`OPCIÓN / ESCENARIO: ${data.scenarioInfo.label.toUpperCase()}`);
+    }
+    const stripText = noticeParts.join('   |   ');
+    const stripLines = doc.splitTextToSize(s(stripText), CONTENT_WIDTH - 6) as string[];
+    const stripH = 4.5 + stripLines.length * 3.6;
+    y = ensureSpace(doc, y, stripH + 3);
+    doc.setFillColor(...COLORS.primarySoft);
+    doc.setDrawColor(...COLORS.primary);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, stripH, 1, 1, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...COLORS.primary);
+    doc.text(stripLines, MARGIN_X + 3, y + 4.4);
+    y += stripH + 4;
+  }
 
   // 1. Resumen ejecutivo por capítulos / estancias
   const groupNoun = data.options.groupBy === 'room' ? 'Estancia / Planta' : 'Capítulo';
@@ -808,7 +839,11 @@ export function generateClientEstimatePdf(
   return finalizeResult(
     doc,
     'client',
-    buildSafeFilename(data.meta.referenceNumber, 'Cliente', 'pdf')
+    buildSafeFilename(
+      data.meta.referenceNumber,
+      options.filenameSuffix || 'Cliente',
+      'pdf'
+    )
   );
 }
 
@@ -817,18 +852,39 @@ export function generateClientEstimatePdf(
 export function generateInternalStudyPdf(
   estimate: Estimate,
   adminSettings?: AdminSettings,
-  auditReport?: TechnicalAuditReport
+  auditReport?: TechnicalAuditReport,
+  options: InternalStudyPdfOptions = {}
 ): GeneratedPdfResult {
-  const data = buildInternalStudyPdfData(estimate, adminSettings, auditReport);
+  const data = buildInternalStudyPdfData(estimate, adminSettings, auditReport, options);
   const doc = createBasePdf();
 
   let y = drawDocumentHeader(doc, {
-    docBadge: 'ESTUDIO INTERNO REA',
+    docBadge: data.isLaborOnlyMode
+      ? 'ESTUDIO INTERNO · SOLO MANO DE OBRA'
+      : 'ESTUDIO INTERNO REA',
     badgeColor: COLORS.danger,
     meta: data.meta,
     topBannerText: data.confidentialBanner,
     topBannerColor: COLORS.danger,
   });
+
+  if (data.isLaborOnlyMode || data.scenarioInfo.contingencyPct > 0) {
+    const infoBits: string[] = [];
+    if (data.isLaborOnlyMode) {
+      infoBits.push('Modalidad: SOLO MANO DE OBRA (coste materiales = 0,00 €)');
+    }
+    if (data.scenarioInfo.contingencyPct > 0) {
+      infoBits.push(`Escenario emitido: ${data.scenarioInfo.label}`);
+    }
+    doc.setFillColor(...COLORS.lightBg);
+    doc.setDrawColor(...COLORS.border);
+    doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, 6.8, 1, 1, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...COLORS.navy);
+    doc.text(s(infoBits.join('   ·   ')), MARGIN_X + 3, y + 4.5);
+    y += 9;
+  }
 
   // 1. Escalera Financiera REA y Rentabilidad Real
   y = drawSectionHeading(doc, '1. Escalera Financiera REA y Rentabilidad', y, COLORS.danger);
@@ -837,12 +893,16 @@ export function generateInternalStudyPdf(
   const cd = data.costBreakdown;
 
   const ladderRows: RowInput[] = [
-    ['Materiales directos (coste neto adquisición)', moneyPdf(cd.materialCostTotal)],
+    ...(!data.isLaborOnlyMode || cd.materialCostTotal > 0
+      ? [['Materiales directos (coste neto adquisición)', moneyPdf(cd.materialCostTotal)] as RowInput]
+      : []),
     [
       s(`Mano de obra directa (${formatNumberEs(cd.laborHoursTotal)} h totales)`),
       moneyPdf(cd.laborCostTotal),
     ],
-    ['Maquinaria, equipos y medios auxiliares', moneyPdf(cd.machineryCostTotal)],
+    ...(!data.isLaborOnlyMode || cd.machineryCostTotal > 0
+      ? [['Maquinaria, equipos y medios auxiliares', moneyPdf(cd.machineryCostTotal)] as RowInput]
+      : []),
     [
       { content: 'COSTE DIRECTO TOTAL (CD)', styles: { fontStyle: 'bold', fillColor: COLORS.lightBg } },
       { content: moneyPdf(fin.directCost), styles: { fontStyle: 'bold', fillColor: COLORS.lightBg, halign: 'right' } },
@@ -852,6 +912,18 @@ export function generateInternalStudyPdf(
       moneyPdf(fin.indirectCostAmount),
     ],
     ['= Coste de Ejecución Material (CD + CI)', moneyPdf(fin.executionCost)],
+    ...((fin.contingencyAmount ?? 0) > 0
+      ? [
+          [
+            s(`+ Imprevistos de Obra (${pctPdf(fin.contingencyPct)})`),
+            moneyPdf(fin.contingencyAmount),
+          ] as RowInput,
+          [
+            '= Ejecución Ajustada con Imprevistos',
+            moneyPdf(fin.executionCostWithContingency),
+          ] as RowInput,
+        ]
+      : []),
     [
       s(`+ Gastos Generales de Estructura (GG ${pctPdf(fin.overheadPercentage)})`),
       moneyPdf(fin.overheadAmount),
@@ -924,6 +996,50 @@ export function generateInternalStudyPdf(
         1: { cellWidth: 38, halign: 'right' },
       },
     }) + 5;
+
+  if (data.scenarioComparison.contingencyPct > 0) {
+    const cmp = data.scenarioComparison;
+    y =
+      runAutoTable(doc, {
+        startY: y,
+        head: [
+          [
+            'Comparativa de Escenarios',
+            'Escenario Base (0%)',
+            s(`Con ${pctPdf(cmp.contingencyPct)} Imprevistos`),
+            'Diferencia',
+          ],
+        ],
+        body: [
+          [
+            'Base Imponible de Venta',
+            moneyPdf(cmp.base.netTaxBase),
+            moneyPdf(cmp.withContingency.netTaxBase),
+            s(`+${moneyPdf(cmp.deltaNetTaxBase)}`),
+          ],
+          [
+            'Beneficio Neto Real',
+            moneyPdf(cmp.base.netProfitAmount),
+            moneyPdf(cmp.withContingency.netProfitAmount),
+            s(`+${moneyPdf(cmp.deltaNetProfit)}`),
+          ],
+          [
+            'Total Cliente (con IVA)',
+            moneyPdf(cmp.base.totalWithTax),
+            moneyPdf(cmp.withContingency.totalWithTax),
+            s(`+${moneyPdf(cmp.deltaTotalWithTax)}`),
+          ],
+        ],
+        styles: { fontSize: 7.8, cellPadding: 1.8 },
+        headStyles: { fillColor: COLORS.primary, textColor: COLORS.white, fontStyle: 'bold' },
+        columnStyles: {
+          0: { cellWidth: 'auto', fontStyle: 'bold' },
+          1: { cellWidth: 35, halign: 'right' },
+          2: { cellWidth: 40, halign: 'right', fontStyle: 'bold' },
+          3: { cellWidth: 30, halign: 'right' },
+        },
+      }) + 5;
+  }
 
   // 2. Control Regla AEAT del 40% y Rentabilidad por Capítulos
   y = drawSectionHeading(doc, '2. Control Fiscal AEAT 40% y Rentabilidad por Capítulo', y, COLORS.danger);
@@ -1017,8 +1133,12 @@ export function generateInternalStudyPdf(
       );
       y += 9;
 
-      if (item.components.length > 0) {
-        const compRows: RowInput[] = item.components.map((c) => {
+      const visibleComponents = data.isLaborOnlyMode
+        ? item.components.filter((c) => !(c.kind === 'material' && c.totalLineCost === 0))
+        : item.components;
+
+      if (visibleComponents.length > 0) {
+        const compRows: RowInput[] = visibleComponents.map((c) => {
           const kindLabel =
             c.kind === 'material' ? 'MAT' : c.kind === 'labor' ? 'MO' : 'MAQ';
           const pvpDtoLabel =
@@ -1125,7 +1245,11 @@ export function generateInternalStudyPdf(
   return finalizeResult(
     doc,
     'internal',
-    buildSafeFilename(data.meta.referenceNumber, 'Estudio_Interno', 'pdf')
+    buildSafeFilename(
+      data.meta.referenceNumber,
+      options.filenameSuffix || 'Estudio_Interno',
+      'pdf'
+    )
   );
 }
 
@@ -1224,7 +1348,13 @@ export function generateWorkOrderPdf(
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8.2);
     doc.setTextColor(...COLORS.muted);
-    doc.text('No hay materiales descompuestos en las partidas actuales.', MARGIN_X, y + 3);
+    doc.text(
+      data.isLaborOnlyMode
+        ? 'Presupuesto en modalidad Solo Mano de Obra: los materiales principales son aportados por el cliente o contrata.'
+        : 'No hay materiales descompuestos en las partidas actuales.',
+      MARGIN_X,
+      y + 3
+    );
     y += 9;
   } else {
     const matRows: RowInput[] = data.consolidatedMaterials.map((mat) => [
@@ -1319,6 +1449,28 @@ export function generateWorkOrderPdf(
           1: { cellWidth: 32, halign: 'right', fontStyle: 'bold' },
           2: { cellWidth: 42, halign: 'right' },
           3: { cellWidth: 22, halign: 'right' },
+        },
+      }) + 5;
+  }
+
+  if (data.laborByChapter.length > 0) {
+    const chapLaborRows: RowInput[] = data.laborByChapter.map((ch) => [
+      s(`${ch.chapterCode} · ${ch.chapterName}`),
+      s(`${formatNumberEs(ch.totalHours)} h`),
+      s(`${formatNumberEs(ch.estimatedWorkdays8h)} jornadas (8h)`),
+    ]);
+
+    y =
+      runAutoTable(doc, {
+        startY: y,
+        head: [['Capítulo de Obra', 'Horas Totales', 'Jornadas (8h)']],
+        body: chapLaborRows,
+        styles: { fontSize: 7.8, cellPadding: 1.8 },
+        headStyles: { fillColor: COLORS.emerald, textColor: COLORS.white, fontStyle: 'bold' },
+        columnStyles: {
+          0: { cellWidth: 'auto', fontStyle: 'bold' },
+          1: { cellWidth: 34, halign: 'right', fontStyle: 'bold' },
+          2: { cellWidth: 44, halign: 'right' },
         },
       }) + 5;
   }
