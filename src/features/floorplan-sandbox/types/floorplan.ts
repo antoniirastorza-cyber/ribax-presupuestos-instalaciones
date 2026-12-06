@@ -90,6 +90,9 @@ export type MepElementType =
   | 'water_af_acs'
   | 'water_af_only'
   | 'drain_pvc'
+  | 'wc_drain'
+  | 'bidet_drain'
+  | 'siphon_box'
   | 'shutoff_valve'
   | 'boiler_heater'
   | 'manifold'
@@ -101,6 +104,10 @@ export type MepElementType =
   | 'thermostat';
 
 export type MepMountTarget = 'wall' | 'ceiling' | 'floor';
+
+export type DrainMount = 'floor' | 'wall';
+
+export type DrainDiameterMm = 32 | 40 | 50 | 110;
 
 export interface MepElement2D {
   id: string;
@@ -119,6 +126,8 @@ export interface MepElement2D {
   ip44?: boolean;
   rocker1Type?: SwitchRockerFunction;
   rocker2Type?: SwitchRockerFunction;
+  drainMount?: DrainMount;
+  drainDiameterMm?: DrainDiameterMm;
   label?: string;
 }
 
@@ -258,6 +267,7 @@ export interface ComputedRouteSegment {
   toZCm?: number;
   routeZCm?: number;
   ceilingLegStartIndex?: number;
+  diameterMm?: DrainDiameterMm;
   horizontalMeters: number;
   verticalMeters: number;
   netMeters: number;
@@ -294,6 +304,17 @@ export interface FloorplanQuantityTakeoff {
     waterAcsGrossM: number;
     drainPvcNetM: number;
     drainPvcGrossM: number;
+    drainPvcByDiameter?: {
+      d32NetM: number;
+      d32GrossM: number;
+      d40NetM: number;
+      d40GrossM: number;
+      d50NetM: number;
+      d50GrossM: number;
+      d110NetM: number;
+      d110GrossM: number;
+    };
+    siphonBoxesCount?: number;
     climaRefrigNetM: number;
     climaRefrigGrossM: number;
     climaHeatingNetM: number;

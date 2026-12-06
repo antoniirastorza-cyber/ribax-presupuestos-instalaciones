@@ -1,6 +1,7 @@
 import Decimal from 'decimal.js';
 import type {
   ComputedRouteSegment,
+  DrainDiameterMm,
   FloorLevel,
   FloorplanQuantityTakeoff,
   MepElement2D,
@@ -9,6 +10,7 @@ import type {
   Point2D,
   QuantityTakeoffLine,
   Room2D,
+  RoomType,
   RouteLineKind,
   RoutingMode,
 } from '../types/floorplan';
@@ -19,7 +21,17 @@ import {
   getWallSegments,
   roundCm,
 } from './geometry';
-import { SWITCH_ROCKER_LABELS } from './mep-catalog';
+import {
+  SWITCH_ROCKER_LABELS,
+  isDrainElementType,
+  resolveElementDrainDiameterMm,
+  resolveElementDrainMount,
+} from './mep-catalog';
+import {
+  buildWallGraph,
+  findWallGraphPath,
+  type WallGraph,
+} from './wall-graph';
 
 const C1_LIGHTING_TYPES: ReadonlySet<MepElementType> = new Set([
   'switch_1',
@@ -468,6 +480,100 @@ function distancePointToSegment(p: Point2D, a: Point2D, b: Point2D): number {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
+function shiftPolylineParallel(
+  points: Point2D[],
+  parallelOffsetCm = 0
+): Point2D[] {
+  if (!parallelOffsetCm) return points;
+  return points.map((p) => ({
+    x: roundCm(p.x + parallelOffsetCm),
+    y: roundCm(p.y + parallelOffsetCm),
+  }));
+}
+
+function resolveWetCoreDownspoutAnchor(
+  rooms: Room2D[],
+  drainElements: MepElement2D[],
+  wallGraph: WallGraph,
+  fallbackAnchor: Point2D
+): Point2D {
+  const firstWc = drainElements.find((el) => el.type === 'wc_drain');
+  if (firstWc) {
+    const wcRoom = firstWc.roomId
+      ? rooms.find((r) => r.id === firstWc.roomId)
+      : undefined;
+    if (wcRoom && wcRoom.polygon.length > 0) {
+      let bestCorner: Point2D | undefined;
+      let bestDist = Infinity;
+      for (const corner of wcRoom.polygon) {
+        const d = distanceBetween(firstWc, corner);
+        if (d >= 30 && d < bestDist) {
+          bestDist = d;
+          bestCorner = corner;
+        }
+      }
+      if (bestCorner) {
+        return { x: roundCm(bestCorner.x), y: roundCm(bestCorner.y) };
+      }
+      const proj = findClosestWallProjection(firstWc, wcRoom.polygon);
+      if (proj) {
+        const seg = getWallSegments(wcRoom.polygon)[proj.wallIndex];
+        if (seg) {
+          const dStart = distanceBetween(firstWc, seg.start);
+          const dEnd = distanceBetween(firstWc, seg.end);
+          const target = dStart >= 30 ? seg.start : dEnd >= 30 ? seg.end : seg.start;
+          return { x: roundCm(target.x), y: roundCm(target.y) };
+        }
+      }
+    }
+    return { x: roundCm(firstWc.x + 35), y: roundCm(firstWc.y) };
+  }
+
+  const bathKitchenWall = wallGraph.sharedWalls.find(
+    (sw) =>
+      (sw.roomA.roomType === 'bano' && sw.roomB.roomType === 'cocina') ||
+      (sw.roomA.roomType === 'cocina' && sw.roomB.roomType === 'bano')
+  );
+  if (bathKitchenWall) {
+    const isBathA = bathKitchenWall.roomA.roomType === 'bano';
+    const [ovStart, ovEnd] = isBathA
+      ? bathKitchenWall.overlapSpanA
+      : bathKitchenWall.overlapSpanB;
+    const seg = isBathA ? bathKitchenWall.segA : bathKitchenWall.segB;
+    const midT = (ovStart + ovEnd) / 2;
+    const ux = (seg.end.x - seg.start.x) / (seg.lengthCm || 1);
+    const uy = (seg.end.y - seg.start.y) / (seg.lengthCm || 1);
+    return {
+      x: roundCm(seg.start.x + ux * midT),
+      y: roundCm(seg.start.y + uy * midT),
+    };
+  }
+
+  const firstBath = rooms.find((r) => r.roomType === 'bano');
+  if (firstBath && firstBath.polygon.length > 0) {
+    return {
+      x: roundCm(firstBath.polygon[0].x),
+      y: roundCm(firstBath.polygon[0].y),
+    };
+  }
+
+  const firstDrain = drainElements[0];
+  if (firstDrain) {
+    const drainRoom = firstDrain.roomId
+      ? rooms.find((r) => r.id === firstDrain.roomId)
+      : undefined;
+    if (drainRoom && drainRoom.polygon.length > 0) {
+      return {
+        x: roundCm(drainRoom.polygon[0].x),
+        y: roundCm(drainRoom.polygon[0].y),
+      };
+    }
+    return { x: roundCm(firstDrain.x + 40), y: roundCm(firstDrain.y) };
+  }
+
+  return fallbackAnchor;
+}
+
 function createRouteSegment(params: {
   id: string;
   trade: ComputedRouteSegment['trade'];
@@ -483,6 +589,12 @@ function createRouteSegment(params: {
   parallelOffsetCm?: number;
   openings: Opening2D[];
   room?: Room2D;
+  wallGraph?: WallGraph;
+  useWallGraph?: boolean;
+  avoidRoomTypes?: RoomType[];
+  allowWallProject?: boolean;
+  forceDirectFloor?: boolean;
+  diameterMm?: DrainDiameterMm;
   fromEl?: MepElement2D;
   toEl?: MepElement2D;
   usesProvisionalOrigin?: boolean;
@@ -491,26 +603,34 @@ function createRouteSegment(params: {
     params.routingMode === 'floor' && params.kind === 'elec_c1_lighting';
   const roomCeilingCm = params.room?.ceilingHeightCm ?? 260;
 
-  let perimeterCandidate = params.room
-    ? buildPerimeterRoomPath(
-        params.room,
-        params.fromPos,
-        params.toPos,
-        params.openings,
-        params.routingMode,
-        params.parallelOffsetCm ?? 0,
-        {
-          routeZCm: params.routeZCm,
-          ceilingHeightCm: roomCeilingCm,
-          isUpperWallBand,
-        }
-      )
-    : null;
+  let perimeterCandidate =
+    !params.forceDirectFloor && params.room
+      ? buildPerimeterRoomPath(
+          params.room,
+          params.fromPos,
+          params.toPos,
+          params.openings,
+          params.routingMode,
+          params.parallelOffsetCm ?? 0,
+          {
+            routeZCm: params.routeZCm,
+            ceilingHeightCm: roomCeilingCm,
+            isUpperWallBand,
+          }
+        )
+      : null;
 
   let ceilingLegStartIndex: number | undefined;
-  let points: Point2D[];
+  let wallGraphCrossedOpeningTopCm: number | undefined;
+  let points: Point2D[] | null = null;
 
-  if (perimeterCandidate) {
+  if (params.forceDirectFloor) {
+    points = buildOrthogonalPath(
+      params.fromPos,
+      params.toPos,
+      params.parallelOffsetCm ?? 0
+    );
+  } else if (perimeterCandidate) {
     points = perimeterCandidate.points;
   } else if (params.room && isUpperWallBand) {
     const pFrom = findClosestWallProjection(params.fromPos, params.room.polygon);
@@ -535,21 +655,66 @@ function createRouteSegment(params: {
         const ceilingLeg = buildOrthogonalPath(pivot, params.toPos, 0);
         ceilingLegStartIndex = wallCandidate.points.length - 1;
         points = [...wallCandidate.points, ...ceilingLeg.slice(1)];
-      } else {
-        points = buildOrthogonalPath(
+      }
+    }
+  }
+
+  if (!points && params.useWallGraph && params.wallGraph) {
+    const isLightCeilingTarget =
+      isUpperWallBand && params.toEl?.type === 'light_point';
+    const wgResult = findWallGraphPath(
+      params.wallGraph,
+      params.fromPos,
+      params.toPos,
+      {
+        fromRoomId: params.fromEl?.roomId,
+        toRoomId: params.toEl?.roomId,
+        maxWallSnapCm: 35,
+        avoidOpeningsBelowCm: params.routeZCm,
+        avoidRoomTypes: params.avoidRoomTypes,
+        allowProjectToWall: params.allowWallProject ?? isLightCeilingTarget,
+      }
+    );
+
+    if (wgResult && wgResult.points.length > 0) {
+      if (!isUpperWallBand && wgResult.crossedOpeningTopCm) {
+        wallGraphCrossedOpeningTopCm = wgResult.crossedOpeningTopCm;
+      }
+      if (
+        isLightCeilingTarget &&
+        distanceBetween(wgResult.toWallPoint, params.toPos) > 15
+      ) {
+        const wallOnlyRes = findWallGraphPath(
+          params.wallGraph,
           params.fromPos,
-          params.toPos,
+          wgResult.toWallPoint,
+          {
+            fromRoomId: params.fromEl?.roomId,
+            toRoomId: params.toEl?.roomId,
+            maxWallSnapCm: 35,
+            avoidOpeningsBelowCm: params.routeZCm,
+            avoidRoomTypes: params.avoidRoomTypes,
+            allowProjectToWall: true,
+          }
+        );
+        const wallPts = shiftPolylineParallel(
+          wallOnlyRes?.points ?? [wgResult.fromWallPoint, wgResult.toWallPoint],
+          params.parallelOffsetCm ?? 0
+        );
+        const pivot = wallPts[wallPts.length - 1];
+        const ceilingLeg = buildOrthogonalPath(pivot, params.toPos, 0);
+        ceilingLegStartIndex = wallPts.length - 1;
+        points = [...wallPts, ...ceilingLeg.slice(1)];
+      } else {
+        points = shiftPolylineParallel(
+          wgResult.points,
           params.parallelOffsetCm ?? 0
         );
       }
-    } else {
-      points = buildOrthogonalPath(
-        params.fromPos,
-        params.toPos,
-        params.parallelOffsetCm ?? 0
-      );
     }
-  } else {
+  }
+
+  if (!points) {
     points = buildOrthogonalPath(
       params.fromPos,
       params.toPos,
@@ -577,14 +742,14 @@ function createRouteSegment(params: {
   );
 
   // Evitar doble conteo de dintel si ya lo computó computeDetourAndVertical en la misma pared
-  if (
-    detourCount === 0 &&
-    perimeterCandidate &&
-    !perimeterCandidate.avoidsFloorVoid &&
-    perimeterCandidate.crossedOpeningTopCm
-  ) {
+  const effectiveCrossedTopCm =
+    perimeterCandidate && !perimeterCandidate.avoidsFloorVoid
+      ? perimeterCandidate.crossedOpeningTopCm
+      : wallGraphCrossedOpeningTopCm;
+
+  if (detourCount === 0 && effectiveCrossedTopCm) {
     detourCount = Math.max(detourCount, 1);
-    const lintelHeight = perimeterCandidate.crossedOpeningTopCm + 10;
+    const lintelHeight = effectiveCrossedTopCm + 10;
     verticalCm = verticalCm.plus(
       new Decimal(Math.max(0, lintelHeight - params.routeZCm)).times(2)
     );
@@ -608,6 +773,7 @@ function createRouteSegment(params: {
     toZCm: params.toZCm,
     routeZCm: params.routeZCm,
     ceilingLegStartIndex,
+    diameterMm: params.diameterMm,
     horizontalMeters: horizontalMeters.toNumber(),
     verticalMeters: verticalMeters.toNumber(),
     netMeters: netMeters.toNumber(),
@@ -649,6 +815,7 @@ export function computeFloorplanRouting(
   const safeContingency = Math.max(0, Math.min(100, contingencyPercent));
   const roomById = new Map(rooms.map((r) => [r.id, r]));
   const fallbackAnchor = getFloorAnchorFallback(rooms, openings);
+  const wallGraph = buildWallGraph(rooms, openings);
 
   const getRouteElevationCm = (roomId?: string, kind?: RouteLineKind): number => {
     const room = roomId ? roomById.get(roomId) : undefined;
@@ -775,6 +942,7 @@ export function computeFloorplanRouting(
     }
 
     // Troncales CGMP -> Caja de registro / nodo de estancia
+    const isInterRoomTrunk = Boolean(cgmp && room && cgmp.roomId !== room.id);
     if (roomC1.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
       segments.push(
         createRouteSegment({
@@ -792,6 +960,9 @@ export function computeFloorplanRouting(
           parallelOffsetCm: -4,
           openings,
           room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
+          wallGraph,
+          useWallGraph: routingMode === 'floor' && isInterRoomTrunk,
+          allowWallProject: isInterRoomTrunk,
           fromEl: cgmp,
           toEl: hubEl,
           usesProvisionalOrigin: hubProvisional,
@@ -800,6 +971,8 @@ export function computeFloorplanRouting(
     }
 
     if (roomC2.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
+      const trunkC2RouteZCm =
+        routingMode === 'floor' && isInterRoomTrunk ? routeZCmC1 : routeZCmC2;
       segments.push(
         createRouteSegment({
           id: `elec-trunk-c2-${groupKey}`,
@@ -810,12 +983,15 @@ export function computeFloorplanRouting(
           toPos: hubPos,
           fromZCm: cgmpZCm,
           toZCm: hubZCm,
-          routeZCm: routeZCmC2,
+          routeZCm: trunkC2RouteZCm,
           routingMode,
           contingencyPercent: safeContingency,
           parallelOffsetCm: 4,
           openings,
           room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
+          wallGraph,
+          useWallGraph: routingMode === 'floor' && isInterRoomTrunk,
+          allowWallProject: isInterRoomTrunk,
           fromEl: cgmp,
           toEl: hubEl,
           usesProvisionalOrigin: hubProvisional,
@@ -841,6 +1017,8 @@ export function computeFloorplanRouting(
           parallelOffsetCm: -3,
           openings,
           room,
+          wallGraph,
+          useWallGraph: routingMode === 'floor',
           fromEl: hubEl,
           toEl: target,
           usesProvisionalOrigin: hubProvisional,
@@ -865,6 +1043,8 @@ export function computeFloorplanRouting(
           parallelOffsetCm: 3,
           openings,
           room,
+          wallGraph,
+          useWallGraph: routingMode === 'floor',
           fromEl: hubEl,
           toEl: target,
           usesProvisionalOrigin: hubProvisional,
@@ -886,6 +1066,13 @@ export function computeFloorplanRouting(
   // Si hay caldera y colector, enlazar caldera -> colector (AF + ACS)
   if (boiler && manifold && boiler.id !== manifold.id) {
     const zCm = getRouteElevationCm(manifold.roomId ?? boiler.roomId);
+    const sameWaterRoom =
+      boiler.roomId && boiler.roomId === manifold.roomId
+        ? roomById.get(boiler.roomId)
+        : undefined;
+    const useWgWaterMain =
+      routingMode === 'floor' ||
+      (rooms.length >= 2 && boiler.roomId !== manifold.roomId);
     segments.push(
       createRouteSegment({
         id: `water-main-af-${boiler.id}-${manifold.id}`,
@@ -901,6 +1088,10 @@ export function computeFloorplanRouting(
         contingencyPercent: safeContingency,
         parallelOffsetCm: -3,
         openings,
+        room: sameWaterRoom,
+        wallGraph,
+        useWallGraph: useWgWaterMain,
+        avoidRoomTypes: ['salon', 'dormitorio'],
         fromEl: boiler,
         toEl: manifold,
       }),
@@ -918,6 +1109,10 @@ export function computeFloorplanRouting(
         contingencyPercent: safeContingency,
         parallelOffsetCm: 3,
         openings,
+        room: sameWaterRoom,
+        wallGraph,
+        useWallGraph: useWgWaterMain,
+        avoidRoomTypes: ['salon', 'dormitorio'],
         fromEl: boiler,
         toEl: manifold,
       })
@@ -929,6 +1124,17 @@ export function computeFloorplanRouting(
 
   for (const target of waterAfAcsTargets) {
     const zCm = getRouteElevationCm(target.roomId);
+    const sameRoom =
+      supplyOrigin?.roomId && supplyOrigin.roomId === target.roomId && rooms.length >= 2
+        ? roomById.get(target.roomId)
+        : undefined;
+    const isInterRoomWater =
+      rooms.length >= 2 &&
+      Boolean(supplyOrigin?.roomId) &&
+      Boolean(target.roomId) &&
+      supplyOrigin?.roomId !== target.roomId;
+    const useWgWater =
+      routingMode === 'floor' || isInterRoomWater;
     segments.push(
       createRouteSegment({
         id: `water-af-${target.id}`,
@@ -944,6 +1150,10 @@ export function computeFloorplanRouting(
         contingencyPercent: safeContingency,
         parallelOffsetCm: -3,
         openings,
+        room: sameRoom,
+        wallGraph,
+        useWallGraph: useWgWater,
+        avoidRoomTypes: ['salon', 'dormitorio'],
         fromEl: supplyOrigin,
         toEl: target,
         usesProvisionalOrigin: supplyProvisional,
@@ -962,6 +1172,10 @@ export function computeFloorplanRouting(
         contingencyPercent: safeContingency,
         parallelOffsetCm: 3,
         openings,
+        room: sameRoom,
+        wallGraph,
+        useWallGraph: useWgWater,
+        avoidRoomTypes: ['salon', 'dormitorio'],
         fromEl: supplyOrigin,
         toEl: target,
         usesProvisionalOrigin: supplyProvisional,
@@ -972,6 +1186,17 @@ export function computeFloorplanRouting(
   // Toma Solo AF: 1 sola línea AF azul (sin duplicar ACS)
   for (const target of waterAfOnlyTargets) {
     const zCm = getRouteElevationCm(target.roomId);
+    const sameRoom =
+      supplyOrigin?.roomId && supplyOrigin.roomId === target.roomId && rooms.length >= 2
+        ? roomById.get(target.roomId)
+        : undefined;
+    const isInterRoomWater =
+      rooms.length >= 2 &&
+      Boolean(supplyOrigin?.roomId) &&
+      Boolean(target.roomId) &&
+      supplyOrigin?.roomId !== target.roomId;
+    const useWgWater =
+      routingMode === 'floor' || isInterRoomWater;
     segments.push(
       createRouteSegment({
         id: `water-af-only-${target.id}`,
@@ -987,6 +1212,10 @@ export function computeFloorplanRouting(
         contingencyPercent: safeContingency,
         parallelOffsetCm: -3,
         openings,
+        room: sameRoom,
+        wallGraph,
+        useWallGraph: useWgWater,
+        avoidRoomTypes: ['salon', 'dormitorio'],
         fromEl: supplyOrigin,
         toEl: target,
         usesProvisionalOrigin: supplyProvisional,
@@ -994,41 +1223,393 @@ export function computeFloorplanRouting(
     );
   }
 
-  // Evacuación Desagüe PVC hacia bajante más cercana
+  // Evacuación Desagüe PVC en Árbol Ramificado por Diámetros (CTE DB-HS 5)
   const downspouts = openings.filter((op) => op.kind === 'downspout');
-  const drainTargets = mepElements.filter((el) => el.type === 'drain_pvc');
-  for (const drain of drainTargets) {
-    let bestDownspout: Opening2D | undefined;
-    let bestDist = Infinity;
-    for (const ds of downspouts) {
-      const d = distanceBetween(drain, ds);
-      if (d < bestDist) {
-        bestDist = d;
-        bestDownspout = ds;
+  const drainElements = mepElements.filter((el) => isDrainElementType(el.type));
+  const siphonBoxes = mepElements.filter((el) => el.type === 'siphon_box');
+
+  if (drainElements.length > 0) {
+    const wetCoreAnchor = resolveWetCoreDownspoutAnchor(
+      rooms,
+      drainElements,
+      wallGraph,
+      fallbackAnchor
+    );
+
+    const resolveDownspoutForPoint = (
+      pt: Point2D
+    ): { pos: Point2D; roomId?: string; isProvisional: boolean } => {
+      let bestDs: Opening2D | undefined;
+      let bestDist = Infinity;
+      for (const ds of downspouts) {
+        const d = distanceBetween(pt, ds);
+        if (d < bestDist) {
+          bestDist = d;
+          bestDs = ds;
+        }
+      }
+      if (bestDs) {
+        return {
+          pos: { x: bestDs.x, y: bestDs.y },
+          roomId: bestDs.roomId,
+          isProvisional: false,
+        };
+      }
+      return { pos: wetCoreAnchor, roomId: undefined, isProvisional: true };
+    };
+
+    const drainGroups = new Map<string, MepElement2D[]>();
+    for (const el of drainElements) {
+      const key = el.roomId ?? '__unassigned__';
+      const list = drainGroups.get(key) ?? [];
+      list.push(el);
+      drainGroups.set(key, list);
+    }
+
+    for (const [groupKey, groupItems] of drainGroups.entries()) {
+      const room = groupKey !== '__unassigned__' ? roomById.get(groupKey) : undefined;
+      const isBathroomGroup =
+        room?.roomType === 'bano' ||
+        groupItems.some(
+          (el) =>
+            el.type === 'wc_drain' ||
+            el.type === 'siphon_box' ||
+            el.type === 'bathtub_shower' ||
+            el.type === 'bidet_drain'
+        );
+
+      if (isBathroomGroup) {
+        const wcs = groupItems.filter((el) => el.type === 'wc_drain');
+        const siphons = groupItems.filter((el) => el.type === 'siphon_box');
+        const secondaries = groupItems.filter(
+          (el) => el.type !== 'wc_drain' && el.type !== 'siphon_box'
+        );
+        const primaryWc = wcs[0];
+        const dsAnchorPt = primaryWc
+          ? { x: primaryWc.x, y: primaryWc.y }
+          : { x: groupItems[0].x, y: groupItems[0].y };
+        const dsTarget = resolveDownspoutForPoint(dsAnchorPt);
+        const dsLabel = dsTarget.isProvisional ? 'Bajante núcleo húmedo' : 'Bajante';
+
+        const siphonTargetPos: Point2D = primaryWc
+          ? { x: primaryWc.x, y: primaryWc.y }
+          : dsTarget.pos;
+        const siphonTargetEl = primaryWc;
+
+        // Ramales secundarios (Ducha/Bañera Ø40 suelo, Bidé Ø40 suelo, Lavabo Ø40/32 pared)
+        if (siphons.length > 0) {
+          for (const sec of secondaries) {
+            const targetSiphon = findNearestElement(sec, siphons) ?? siphons[0];
+            const secMount = resolveElementDrainMount(sec);
+            const secDiam = resolveElementDrainDiameterMm(sec, room?.roomType);
+            const fromZCm = secMount === 'wall' ? sec.heightFromFloorCm : 0;
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-${sec.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Ramal PVC Ø${secDiam} (${sec.label || sec.type}) → Bote Sifónico`,
+                fromPos: { x: sec.x, y: sec.y },
+                toPos: { x: targetSiphon.x, y: targetSiphon.y },
+                fromZCm,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: secDiam,
+                forceDirectFloor: true,
+                fromEl: sec,
+                toEl: targetSiphon,
+              })
+            );
+          }
+
+          for (const siphon of siphons) {
+            const sameRoomOut =
+              Boolean(primaryWc) ||
+              (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
+              (dsTarget.isProvisional && Boolean(room));
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-siphon-${siphon.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Colector Bote Sifónico Ø50 → ${primaryWc ? 'Colector WC' : dsLabel}`,
+                fromPos: { x: siphon.x, y: siphon.y },
+                toPos: siphonTargetPos,
+                fromZCm: 0,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: 50,
+                wallGraph,
+                useWallGraph: !sameRoomOut && rooms.length >= 2,
+                avoidRoomTypes: ['salon', 'dormitorio'],
+                allowWallProject: true,
+                forceDirectFloor: sameRoomOut,
+                fromEl: siphon,
+                toEl: siphonTargetEl,
+                usesProvisionalOrigin: !primaryWc && dsTarget.isProvisional,
+              })
+            );
+          }
+        } else if (primaryWc) {
+          for (const sec of secondaries) {
+            const secMount = resolveElementDrainMount(sec);
+            const secDiam = resolveElementDrainDiameterMm(sec, room?.roomType);
+            const fromZCm = secMount === 'wall' ? sec.heightFromFloorCm : 0;
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-${sec.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Ramal PVC Ø${secDiam} (${sec.label || sec.type}) → Colector WC`,
+                fromPos: { x: sec.x, y: sec.y },
+                toPos: { x: primaryWc.x, y: primaryWc.y },
+                fromZCm,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: secDiam,
+                forceDirectFloor: true,
+                fromEl: sec,
+                toEl: primaryWc,
+              })
+            );
+          }
+        } else if (secondaries.length === 1) {
+          const sec = secondaries[0];
+          const secMount = resolveElementDrainMount(sec);
+          const secDiam = resolveElementDrainDiameterMm(sec, room?.roomType);
+          const sameRoomOut =
+            (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
+            (dsTarget.isProvisional && Boolean(room));
+          segments.push(
+            createRouteSegment({
+              id: `drain-pvc-${sec.id}`,
+              trade: 'fontaneria',
+              kind: 'drain_pvc',
+              label: `Desagüe PVC Ø${secDiam} → ${dsLabel}`,
+              fromPos: { x: sec.x, y: sec.y },
+              toPos: dsTarget.pos,
+              fromZCm: secMount === 'wall' ? sec.heightFromFloorCm : 0,
+              toZCm: 0,
+              routeZCm: 0,
+              routingMode: 'floor',
+              contingencyPercent: safeContingency,
+              openings,
+              diameterMm: secDiam,
+              wallGraph,
+              useWallGraph: !sameRoomOut && rooms.length >= 2,
+              avoidRoomTypes: ['salon', 'dormitorio'],
+              allowWallProject: true,
+              forceDirectFloor: sameRoomOut,
+              fromEl: sec,
+              usesProvisionalOrigin: dsTarget.isProvisional,
+            })
+          );
+        } else if (secondaries.length > 1) {
+          // Agrupar secundarios sin WC ni bote sifónico en un colector común Ø50 del baño
+          const sorted = secondaries
+            .slice()
+            .sort(
+              (a, b) =>
+                distanceBetween(b, dsTarget.pos) - distanceBetween(a, dsTarget.pos)
+            );
+          const junctionEl = sorted[sorted.length - 1];
+          for (let i = 0; i < sorted.length - 1; i += 1) {
+            const sec = sorted[i];
+            const secMount = resolveElementDrainMount(sec);
+            const secDiam = resolveElementDrainDiameterMm(sec, room?.roomType);
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-${sec.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Ramal PVC Ø${secDiam} → Colector Baño`,
+                fromPos: { x: sec.x, y: sec.y },
+                toPos: { x: junctionEl.x, y: junctionEl.y },
+                fromZCm: secMount === 'wall' ? sec.heightFromFloorCm : 0,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: secDiam,
+                forceDirectFloor: true,
+                fromEl: sec,
+                toEl: junctionEl,
+              })
+            );
+          }
+          const jMount = resolveElementDrainMount(junctionEl);
+          const jDiam = resolveElementDrainDiameterMm(junctionEl, room?.roomType);
+          if (jMount === 'wall' && junctionEl.heightFromFloorCm > 2) {
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-drop-${junctionEl.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Bajada pared Ø${jDiam} (${junctionEl.label || junctionEl.type})`,
+                fromPos: { x: junctionEl.x, y: junctionEl.y },
+                toPos: { x: junctionEl.x, y: junctionEl.y },
+                fromZCm: junctionEl.heightFromFloorCm,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: jDiam,
+                forceDirectFloor: true,
+                fromEl: junctionEl,
+              })
+            );
+          }
+          segments.push(
+            createRouteSegment({
+              id: `drain-pvc-col-${junctionEl.id}`,
+              trade: 'fontaneria',
+              kind: 'drain_pvc',
+              label: `Colector Baño Ø50 → ${dsLabel}`,
+              fromPos: { x: junctionEl.x, y: junctionEl.y },
+              toPos: dsTarget.pos,
+              fromZCm: 0,
+              toZCm: 0,
+              routeZCm: 0,
+              routingMode: 'floor',
+              contingencyPercent: safeContingency,
+              openings,
+              diameterMm: 50,
+              forceDirectFloor: Boolean(dsTarget.isProvisional || dsTarget.roomId === room?.id),
+              wallGraph,
+              useWallGraph: rooms.length >= 2 && !dsTarget.isProvisional && dsTarget.roomId !== room?.id,
+              avoidRoomTypes: ['salon', 'dormitorio'],
+              allowWallProject: true,
+              fromEl: junctionEl,
+              usesProvisionalOrigin: dsTarget.isProvisional,
+            })
+          );
+        }
+
+        // Colector principal único Ø110 por inodoro (WC -> Bajante)
+        for (const wc of wcs) {
+          const wcDiam = resolveElementDrainDiameterMm(wc, room?.roomType);
+          const sameRoomOut =
+            (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
+            (dsTarget.isProvisional && Boolean(room));
+          segments.push(
+            createRouteSegment({
+              id: `drain-pvc-main-${wc.id}`,
+              trade: 'fontaneria',
+              kind: 'drain_pvc',
+              label: `Colector Principal Ø${wcDiam} (WC) → ${dsLabel}`,
+              fromPos: { x: wc.x, y: wc.y },
+              toPos: dsTarget.pos,
+              fromZCm: 0,
+              toZCm: 0,
+              routeZCm: 0,
+              routingMode: 'floor',
+              contingencyPercent: safeContingency,
+              openings,
+              diameterMm: wcDiam,
+              wallGraph,
+              useWallGraph: !sameRoomOut && rooms.length >= 2,
+              avoidRoomTypes: ['salon', 'dormitorio'],
+              allowWallProject: true,
+              forceDirectFloor: sameRoomOut,
+              fromEl: wc,
+              usesProvisionalOrigin: dsTarget.isProvisional,
+            })
+          );
+        }
+      } else {
+        // Cocinas u otras estancias: bajada vertical de pared + colector horizontal único por paredes
+        const refPt = { x: groupItems[0].x, y: groupItems[0].y };
+        const dsTarget = resolveDownspoutForPoint(refPt);
+        const dsLabel = dsTarget.isProvisional ? 'Bajante núcleo húmedo' : 'Bajante';
+
+        const ordered = groupItems
+          .slice()
+          .sort(
+            (a, b) =>
+              distanceBetween(b, dsTarget.pos) - distanceBetween(a, dsTarget.pos)
+          );
+
+        for (let i = 0; i < ordered.length; i += 1) {
+          const curr = ordered[i];
+          const dMount = resolveElementDrainMount(curr);
+          const dDiam = resolveElementDrainDiameterMm(curr, room?.roomType);
+          const nextEl = i < ordered.length - 1 ? ordered[i + 1] : undefined;
+          const destPos = nextEl ? { x: nextEl.x, y: nextEl.y } : dsTarget.pos;
+          const destInSameRoom = Boolean(nextEl) || (dsTarget.roomId !== undefined && dsTarget.roomId === room?.id);
+
+          if (i > 0 && dMount === 'wall' && curr.heightFromFloorCm > 2) {
+            segments.push(
+              createRouteSegment({
+                id: `drain-pvc-drop-${curr.id}`,
+                trade: 'fontaneria',
+                kind: 'drain_pvc',
+                label: `Bajada pared Ø${dDiam} (${curr.label || curr.type})`,
+                fromPos: { x: curr.x, y: curr.y },
+                toPos: { x: curr.x, y: curr.y },
+                fromZCm: curr.heightFromFloorCm,
+                toZCm: 0,
+                routeZCm: 0,
+                routingMode: 'floor',
+                contingencyPercent: safeContingency,
+                openings,
+                diameterMm: dDiam,
+                forceDirectFloor: true,
+                fromEl: curr,
+              })
+            );
+          }
+
+          const segDiam =
+            i === 0 ? dDiam : (Math.max(50, dDiam) as DrainDiameterMm);
+          segments.push(
+            createRouteSegment({
+              id:
+                i === 0
+                  ? `drain-pvc-${curr.id}`
+                  : `drain-pvc-col-${curr.id}`,
+              trade: 'fontaneria',
+              kind: 'drain_pvc',
+              label: nextEl
+                ? `Colector ${room?.name ?? 'Cocina'} Ø${segDiam} → ${nextEl.label || nextEl.type}`
+                : `Colector ${room?.name ?? 'Cocina'} Ø${segDiam} → ${dsLabel}`,
+              fromPos: { x: curr.x, y: curr.y },
+              toPos: destPos,
+              fromZCm:
+                i === 0
+                  ? dMount === 'wall'
+                    ? curr.heightFromFloorCm
+                    : 0
+                  : 0,
+              toZCm: 0,
+              routeZCm: 0,
+              routingMode: 'floor',
+              contingencyPercent: safeContingency,
+              openings,
+              diameterMm: segDiam,
+              room: destInSameRoom ? room : undefined,
+              wallGraph,
+              useWallGraph: rooms.length >= 2,
+              avoidRoomTypes: ['salon', 'dormitorio'],
+              allowWallProject: true,
+              fromEl: curr,
+              toEl: nextEl,
+              usesProvisionalOrigin: !nextEl && dsTarget.isProvisional,
+            })
+          );
+        }
       }
     }
-    const sinkPos: Point2D = bestDownspout
-      ? { x: bestDownspout.x, y: bestDownspout.y }
-      : fallbackAnchor;
-    segments.push(
-      createRouteSegment({
-        id: `drain-pvc-${drain.id}`,
-        trade: 'fontaneria',
-        kind: 'drain_pvc',
-        label: `Desagüe PVC → ${bestDownspout ? 'Bajante' : 'Bajante provisional'}`,
-        fromPos: { x: drain.x, y: drain.y },
-        toPos: sinkPos,
-        fromZCm: drain.heightFromFloorCm,
-        toZCm: 0,
-        routeZCm: 0,
-        routingMode: 'floor',
-        contingencyPercent: safeContingency,
-        parallelOffsetCm: 0,
-        openings,
-        fromEl: drain,
-        usesProvisionalOrigin: !bestDownspout,
-      })
-    );
   }
 
   // ── 3. CLIMATIZACIÓN (RITE) ──────────────────────────────────────────────
@@ -1129,6 +1710,91 @@ export function computeFloorplanRouting(
   const climaRefrig = sumKind('clima_refrig');
   const climaHeating = sumKind('clima_heating');
 
+  const sumDrainDiameter = (diameterMm: DrainDiameterMm) => {
+    let net = new Decimal(0);
+    for (const seg of segments) {
+      if (seg.kind === 'drain_pvc' && (seg.diameterMm ?? 40) === diameterMm) {
+        net = net.plus(seg.netMeters);
+      }
+    }
+    const netRounded = net.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const grossRounded = applyContingencyMeters(netRounded, safeContingency);
+    return { net: netRounded, gross: grossRounded };
+  };
+
+  const drain32 = sumDrainDiameter(32);
+  const drain40 = sumDrainDiameter(40);
+  const drain50 = sumDrainDiameter(50);
+  const drain110 = sumDrainDiameter(110);
+
+  const drainLines: QuantityTakeoffLine[] = [];
+  if (drain32.net.gt(0)) {
+    drainLines.push({
+      code: 'FONT-PVC-32',
+      trade: 'fontaneria',
+      label: 'Tubería Desagüe PVC Ø32 mm',
+      spec: 'Serie B Ø32 mm ramal secundario hasta colector/bote',
+      unit: 'm',
+      netQuantity: drain32.net.toNumber(),
+      grossQuantity: drain32.gross.toNumber(),
+    });
+  }
+  if (drain40.net.gt(0)) {
+    drainLines.push({
+      code: 'FONT-PVC-40',
+      trade: 'fontaneria',
+      label: 'Tubería Desagüe PVC Ø40 mm',
+      spec: 'Serie B Ø40 mm ducha/bañera/lavabo/bidé hasta colector',
+      unit: 'm',
+      netQuantity: drain40.net.toNumber(),
+      grossQuantity: drain40.gross.toNumber(),
+    });
+  }
+  if (drain50.net.gt(0)) {
+    drainLines.push({
+      code: 'FONT-PVC-50',
+      trade: 'fontaneria',
+      label: 'Tubería Desagüe PVC Ø50 mm',
+      spec: 'Serie B Ø50 mm colector cocina/bote sifónico',
+      unit: 'm',
+      netQuantity: drain50.net.toNumber(),
+      grossQuantity: drain50.gross.toNumber(),
+    });
+  }
+  if (drain110.net.gt(0)) {
+    drainLines.push({
+      code: 'FONT-PVC-110',
+      trade: 'fontaneria',
+      label: 'Tubería Colector Principal PVC Ø110 mm',
+      spec: 'Serie B Ø110 mm acometida inodoro (WC) hasta bajante general',
+      unit: 'm',
+      netQuantity: drain110.net.toNumber(),
+      grossQuantity: drain110.gross.toNumber(),
+    });
+  }
+  if (drainLines.length === 0) {
+    drainLines.push({
+      code: 'FONT-PVC',
+      trade: 'fontaneria',
+      label: 'Evacuación Desagüe PVC',
+      spec: 'Serie B Ø32-110 mm hasta bajante',
+      unit: 'm',
+      netQuantity: drainPvc.net.toNumber(),
+      grossQuantity: drainPvc.gross.toNumber(),
+    });
+  }
+  if (siphonBoxes.length > 0) {
+    drainLines.push({
+      code: 'FONT-BSIF',
+      trade: 'fontaneria',
+      label: 'Bote Sifónico (Ø50)',
+      spec: 'Colector sifónico registrable de PVC en suelo de baño',
+      unit: 'ud',
+      netQuantity: siphonBoxes.length,
+      grossQuantity: siphonBoxes.length,
+    });
+  }
+
   const totalPlumbingGross = waterAf.gross.plus(waterAcs.gross).plus(drainPvc.gross);
   const plumbingFixingsCount = totalPlumbingGross.gt(0)
     ? totalPlumbingGross.div(new Decimal('0.8')).ceil().toNumber()
@@ -1223,15 +1889,7 @@ export function computeFloorplanRouting(
       netQuantity: waterAcs.net.toNumber(),
       grossQuantity: waterAcs.gross.toNumber(),
     },
-    {
-      code: 'FONT-PVC',
-      trade: 'fontaneria',
-      label: 'Evacuación Desagüe PVC',
-      spec: 'Serie B Ø40-50 mm hasta bajante',
-      unit: 'm',
-      netQuantity: drainPvc.net.toNumber(),
-      grossQuantity: drainPvc.gross.toNumber(),
-    },
+    ...drainLines,
     {
       code: 'FONT-FIJ',
       trade: 'fontaneria',
@@ -1288,6 +1946,17 @@ export function computeFloorplanRouting(
         waterAcsGrossM: waterAcs.gross.toNumber(),
         drainPvcNetM: drainPvc.net.toNumber(),
         drainPvcGrossM: drainPvc.gross.toNumber(),
+        drainPvcByDiameter: {
+          d32NetM: drain32.net.toNumber(),
+          d32GrossM: drain32.gross.toNumber(),
+          d40NetM: drain40.net.toNumber(),
+          d40GrossM: drain40.gross.toNumber(),
+          d50NetM: drain50.net.toNumber(),
+          d50GrossM: drain50.gross.toNumber(),
+          d110NetM: drain110.net.toNumber(),
+          d110GrossM: drain110.gross.toNumber(),
+        },
+        siphonBoxesCount: siphonBoxes.length,
         climaRefrigNetM: climaRefrig.net.toNumber(),
         climaRefrigGrossM: climaRefrig.gross.toNumber(),
         climaHeatingNetM: climaHeating.net.toNumber(),

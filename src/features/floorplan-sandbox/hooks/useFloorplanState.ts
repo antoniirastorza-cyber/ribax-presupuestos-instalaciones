@@ -30,7 +30,10 @@ import {
   syncAnchoredItemsToRoom,
 } from '../lib/geometry';
 import {
+  getDefaultDrainDiameterMm,
+  getDefaultDrainMount,
   getDefaultMepHeightCm,
+  isDrainElementType,
   MEP_CATALOG_BY_TYPE,
   OPENING_PRESETS,
   ROOM_TYPE_PRESETS,
@@ -611,6 +614,10 @@ export function useFloorplanState() {
             : mepType === 'switch_2'
               ? 'interruptor'
               : undefined,
+        drainMount: isDrainElementType(mepType) ? getDefaultDrainMount(mepType) : undefined,
+        drainDiameterMm: isDrainElementType(mepType)
+          ? getDefaultDrainDiameterMm(mepType, containingRoom?.roomType)
+          : undefined,
       };
 
       commit((prev) => ({
@@ -628,6 +635,33 @@ export function useFloorplanState() {
         const current = prev.mepElements.find((m) => m.id === mepId);
         if (!current) return prev;
         let updated: MepElement2D = { ...current, ...patch };
+        if (patch.drainMount !== undefined && isDrainElementType(updated.type)) {
+          updated.mount = patch.drainMount;
+          if (patch.heightFromFloorCm === undefined) {
+            updated.heightFromFloorCm = patch.drainMount === 'floor' ? 0 : 50;
+          }
+          if (patch.drainMount === 'wall' && updated.wallIndex === undefined) {
+            const floorRooms = prev.rooms.filter((r) => r.floorId === updated.floorId);
+            const targetRooms = updated.roomId
+              ? floorRooms.filter((r) => r.id === updated.roomId)
+              : floorRooms;
+            const wallMatch = findClosestRoomAndWall(
+              { x: updated.x, y: updated.y },
+              targetRooms,
+              250
+            );
+            if (wallMatch) {
+              updated = {
+                ...updated,
+                roomId: wallMatch.room.id,
+                wallIndex: wallMatch.projection.wallIndex,
+                distanceFromCornerCm: wallMatch.projection.distanceFromCornerCm,
+                x: wallMatch.projection.projectedPoint.x,
+                y: wallMatch.projection.projectedPoint.y,
+              };
+            }
+          }
+        }
         if (
           updated.mount === 'wall' &&
           updated.roomId &&

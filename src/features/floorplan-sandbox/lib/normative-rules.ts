@@ -10,7 +10,7 @@ import type {
   WetZoneVolumeBounds,
 } from '../types/floorplan';
 import { distanceBetween, roundCm } from './geometry';
-import { MEP_CATALOG_BY_TYPE } from './mep-catalog';
+import { MEP_CATALOG_BY_TYPE, isDrainElementType } from './mep-catalog';
 
 const FORBIDDEN_IN_V1_V2_TYPES: ReadonlySet<MepElementType> = new Set([
   'cgmp',
@@ -308,6 +308,22 @@ export function validateFloorplanNormative(
         suggestedFix: 'Coloca una Caja de Registro sobre una pared a 230 cm para derivación normativa.',
       });
     }
+  }
+
+  // 6. Evacuación CTE DB-HS 5 sin bajante general colocada
+  const hasDrains = mepElements.some((el) => isDrainElementType(el.type));
+  const hasDownspout = openings.some((op) => op.kind === 'downspout');
+  if (hasDrains && !hasDownspout) {
+    alerts.push({
+      id: `missing-downspout-${floor.id}`,
+      severity: 'warning',
+      normativeRef: 'CTE DB-HS 5',
+      title: 'Sin bajante general definida (evacuación provisional en núcleo húmedo)',
+      description:
+        'Se ha calculado una bajante provisional en el núcleo húmedo (inodoro / tabique baño-cocina). Coloca una Bajante (Ø110) para fijar el recorrido real.',
+      suggestedFix:
+        'Añade una Bajante desde el bloque Huecos en la esquina o patinillo del baño.',
+    });
   }
 
   return { wetZones, alerts };

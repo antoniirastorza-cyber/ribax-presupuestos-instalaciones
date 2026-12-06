@@ -1,4 +1,7 @@
 import type {
+  DrainDiameterMm,
+  DrainMount,
+  MepElement2D,
   MepElementType,
   MepMountTarget,
   MepTrade,
@@ -17,6 +20,8 @@ export interface MepCatalogItem {
   defaultLengthCm?: number;
   defaultWidthCm?: number;
   defaultIp44?: boolean;
+  defaultDrainMount?: DrainMount;
+  defaultDrainDiameterMm?: DrainDiameterMm;
   description: string;
 }
 
@@ -188,11 +193,52 @@ export const MEP_CATALOG: MepCatalogItem[] = [
   {
     type: 'drain_pvc',
     trade: 'fontaneria',
-    label: 'Desagüe PVC',
+    label: 'Desagüe Pared (Lavabo / Fregadero)',
     shortCode: 'DES',
     mount: 'wall',
     defaultHeightCm: 50,
-    description: 'Toma de evacuación PVC',
+    defaultDrainMount: 'wall',
+    defaultDrainDiameterMm: 40,
+    description: 'Toma de evacuación en pared a 50 cm (Ø40 baño / Ø50 cocina)',
+  },
+  {
+    type: 'wc_drain',
+    trade: 'fontaneria',
+    label: 'Inodoro / WC (Ø110 suelo)',
+    shortCode: 'WC',
+    mount: 'floor',
+    defaultHeightCm: 0,
+    defaultLengthCm: 65,
+    defaultWidthCm: 38,
+    defaultDrainMount: 'floor',
+    defaultDrainDiameterMm: 110,
+    description: 'Evacuación directa en suelo Ø110 mm hacia bajante (CTE DB-HS 5)',
+  },
+  {
+    type: 'bidet_drain',
+    trade: 'fontaneria',
+    label: 'Bidé (Ø40 suelo)',
+    shortCode: 'BID',
+    mount: 'floor',
+    defaultHeightCm: 0,
+    defaultLengthCm: 54,
+    defaultWidthCm: 36,
+    defaultDrainMount: 'floor',
+    defaultDrainDiameterMm: 40,
+    description: 'Desagüe sanitario en suelo Ø40 mm hacia bote sifónico o colector',
+  },
+  {
+    type: 'siphon_box',
+    trade: 'fontaneria',
+    label: 'Bote Sifónico (Ø50 suelo)',
+    shortCode: 'BSIF',
+    mount: 'floor',
+    defaultHeightCm: 0,
+    defaultLengthCm: 14,
+    defaultWidthCm: 14,
+    defaultDrainMount: 'floor',
+    defaultDrainDiameterMm: 50,
+    description: 'Colector sifónico de suelo que agrupa ducha/lavabo/bidé y sale en Ø50',
   },
   {
     type: 'shutoff_valve',
@@ -233,7 +279,9 @@ export const MEP_CATALOG: MepCatalogItem[] = [
     defaultLengthCm: 140,
     defaultWidthCm: 75,
     defaultIp44: true,
-    description: 'Zona húmeda ITC-BT-27 (bañera o ducha)',
+    defaultDrainMount: 'floor',
+    defaultDrainDiameterMm: 40,
+    description: 'Zona húmeda ITC-BT-27 (bañera o ducha) con desagüe Ø40 en suelo',
   },
 
   // Climatización
@@ -329,6 +377,49 @@ export function getDefaultMepHeightCm(
   }
 
   return item.defaultHeightCm;
+}
+
+export const DRAIN_ELEMENT_TYPES = new Set<MepElementType>([
+  'drain_pvc',
+  'wc_drain',
+  'bidet_drain',
+  'siphon_box',
+  'bathtub_shower',
+]);
+
+export function isDrainElementType(type: MepElementType): boolean {
+  return DRAIN_ELEMENT_TYPES.has(type);
+}
+
+export function getDefaultDrainMount(type: MepElementType): DrainMount {
+  if (type === 'drain_pvc') return 'wall';
+  return 'floor';
+}
+
+export function getDefaultDrainDiameterMm(
+  type: MepElementType,
+  roomType?: RoomType
+): DrainDiameterMm {
+  if (type === 'wc_drain') return 110;
+  if (type === 'siphon_box') return 50;
+  if (type === 'bidet_drain' || type === 'bathtub_shower') return 40;
+  if (type === 'drain_pvc') {
+    return roomType === 'cocina' ? 50 : 40;
+  }
+  return 40;
+}
+
+export function resolveElementDrainMount(
+  el: Pick<MepElement2D, 'type' | 'drainMount'>
+): DrainMount {
+  return el.drainMount ?? getDefaultDrainMount(el.type);
+}
+
+export function resolveElementDrainDiameterMm(
+  el: Pick<MepElement2D, 'type' | 'drainDiameterMm'>,
+  roomType?: RoomType
+): DrainDiameterMm {
+  return el.drainDiameterMm ?? getDefaultDrainDiameterMm(el.type, roomType);
 }
 
 export const ROOM_TYPE_PRESETS: Record<

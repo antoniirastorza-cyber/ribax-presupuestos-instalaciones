@@ -55,7 +55,12 @@ import {
   roundCm,
   snapPoint,
 } from '../lib/geometry';
-import { MEP_CATALOG_BY_TYPE, TRADE_META } from '../lib/mep-catalog';
+import {
+  MEP_CATALOG_BY_TYPE,
+  TRADE_META,
+  resolveElementDrainDiameterMm,
+  resolveElementDrainMount,
+} from '../lib/mep-catalog';
 
 interface FloorplanCanvasProps {
   rooms: Room2D[];
@@ -973,14 +978,43 @@ export function FloorplanCanvas({
 
         {/* Capa: Trazados ortogonales (C1, C2, AF, ACS, PVC, Clima) */}
         {visibleRoutes.map((seg) => {
-          const style = ROUTE_STYLE[seg.kind];
+          const baseStyle = ROUTE_STYLE[seg.kind];
+          const drainWidth =
+            seg.kind === 'drain_pvc'
+              ? seg.diameterMm === 110
+                ? 5.2
+                : seg.diameterMm === 50
+                  ? 3.4
+                  : 2.3
+              : baseStyle.width;
+          const drainColor =
+            seg.kind === 'drain_pvc' && seg.diameterMm === 110
+              ? '#6d28d9'
+              : seg.kind === 'drain_pvc' && seg.diameterMm === 50
+                ? '#7c3aed'
+                : seg.kind === 'drain_pvc'
+                  ? '#9333ea'
+                  : baseStyle.color;
           const isHovered = hoveredRouteId === seg.id;
           const isLinkedToSelection =
             selection?.kind === 'mep' &&
             (seg.fromElementId === selection.id || seg.toElementId === selection.id);
           const showBadge = isHovered || isLinkedToSelection;
+          const showDrainDiamPill =
+            !showBadge &&
+            seg.kind === 'drain_pvc' &&
+            Boolean(seg.diameterMm) &&
+            (seg.diameterMm === 110 || seg.diameterMm === 50) &&
+            seg.horizontalMeters >= 0.25 &&
+            viewBox.width < 1600;
           const midIdx = Math.floor(seg.points.length / 2);
-          const midPt = seg.points[midIdx] ?? seg.points[0];
+          const midPt =
+            seg.points.length >= 2
+              ? {
+                  x: (seg.points[midIdx - 1].x + seg.points[midIdx].x) / 2,
+                  y: (seg.points[midIdx - 1].y + seg.points[midIdx].y) / 2,
+                }
+              : seg.points[0];
 
           return (
             <g
@@ -993,10 +1027,10 @@ export function FloorplanCanvas({
               <polyline
                 points={seg.points.map((p) => `${p.x},${p.y}`).join(' ')}
                 fill="none"
-                stroke={style.color}
-                strokeWidth={showBadge ? style.width + 1.8 : style.width}
-                strokeOpacity={showBadge ? 1 : 0.78}
-                strokeDasharray={style.dash}
+                stroke={drainColor}
+                strokeWidth={showBadge ? drainWidth + 1.8 : drainWidth}
+                strokeOpacity={showBadge ? 1 : 0.82}
+                strokeDasharray={baseStyle.dash}
                 strokeLinejoin="round"
                 strokeLinecap="round"
               />
@@ -1007,15 +1041,41 @@ export function FloorplanCanvas({
                 stroke="transparent"
                 strokeWidth={12}
               />
+              {showDrainDiamPill && midPt && seg.diameterMm && (
+                <g
+                  transform={`translate(${midPt.x}, ${midPt.y - 10})`}
+                  className="pointer-events-none"
+                >
+                  <rect
+                    x={-16}
+                    y={-7}
+                    width={32}
+                    height={13}
+                    rx={3}
+                    className="fill-card stroke-violet-500/50"
+                    strokeWidth={0.8}
+                  />
+                  <text
+                    x={0}
+                    y={2.5}
+                    textAnchor="middle"
+                    fill={drainColor}
+                    className="font-mono font-bold"
+                    style={{ fontSize: '8px' }}
+                  >
+                    Ø{seg.diameterMm}
+                  </text>
+                </g>
+              )}
               {showBadge && midPt && (
                 <g
                   transform={`translate(${midPt.x}, ${midPt.y - 12})`}
                   className="pointer-events-none"
                 >
                   <rect
-                    x={-30}
+                    x={seg.diameterMm ? -44 : -30}
                     y={-9}
-                    width={60}
+                    width={seg.diameterMm ? 88 : 60}
                     height={16}
                     rx={4}
                     className="fill-card stroke-border"
@@ -1025,11 +1085,13 @@ export function FloorplanCanvas({
                     x={0}
                     y={2.5}
                     textAnchor="middle"
-                    fill={style.color}
+                    fill={drainColor}
                     className="font-mono font-bold"
                     style={{ fontSize: '9.5px' }}
                   >
-                    {seg.netMeters.toFixed(2)} m
+                    {seg.diameterMm
+                      ? `Ø${seg.diameterMm} · ${seg.netMeters.toFixed(2)} m`
+                      : `${seg.netMeters.toFixed(2)} m`}
                   </text>
                 </g>
               )}
@@ -1319,17 +1381,114 @@ export function FloorplanCanvas({
               )}
 
               {el.type === 'bathtub_shower' ? (
-                <rect
-                  x={-(el.lengthCm ?? 140) / 2}
-                  y={-(el.widthCm ?? 75) / 2}
-                  width={el.lengthCm ?? 140}
-                  height={el.widthCm ?? 75}
-                  rx={6}
-                  fill={color}
-                  fillOpacity={0.14}
-                  stroke={color}
-                  strokeWidth={2.5}
-                />
+                <g>
+                  <rect
+                    x={-(el.lengthCm ?? 140) / 2}
+                    y={-(el.widthCm ?? 75) / 2}
+                    width={el.lengthCm ?? 140}
+                    height={el.widthCm ?? 75}
+                    rx={6}
+                    fill={color}
+                    fillOpacity={0.14}
+                    stroke={color}
+                    strokeWidth={2.5}
+                  />
+                  <circle
+                    cx={(el.lengthCm ?? 140) / 2 - 22}
+                    cy={0}
+                    r={6.5}
+                    fill="#7c3aed"
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                  />
+                </g>
+              ) : el.type === 'wc_drain' ? (
+                <g>
+                  <rect
+                    x={-18}
+                    y={-14}
+                    width={36}
+                    height={28}
+                    rx={9}
+                    fill="#6d28d9"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={18}
+                    fill="none"
+                    stroke="#6d28d9"
+                    strokeWidth={1.2}
+                    strokeDasharray="3 2"
+                  />
+                </g>
+              ) : el.type === 'bidet_drain' ? (
+                <g>
+                  <ellipse
+                    cx={0}
+                    cy={0}
+                    rx={15}
+                    ry={11}
+                    fill="#8b5cf6"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                </g>
+              ) : el.type === 'siphon_box' ? (
+                <g>
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={14}
+                    fill="none"
+                    stroke="#5b21b6"
+                    strokeWidth={1.6}
+                    strokeDasharray="3 2"
+                  />
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={10.5}
+                    fill="#5b21b6"
+                    stroke="#ffffff"
+                    strokeWidth={1.8}
+                  />
+                </g>
+              ) : el.type === 'drain_pvc' ? (
+                resolveElementDrainMount(el) === 'floor' ? (
+                  <g>
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={14}
+                      fill="none"
+                      stroke="#7c3aed"
+                      strokeWidth={1.5}
+                      strokeDasharray="3 2"
+                    />
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={11}
+                      fill="#7c3aed"
+                      stroke="#ffffff"
+                      strokeWidth={1.8}
+                    />
+                  </g>
+                ) : (
+                  <rect
+                    x={-13}
+                    y={-12}
+                    width={26}
+                    height={24}
+                    rx={4}
+                    fill="#7c3aed"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                )
               ) : el.type === 'led_strip' ? (
                 <line
                   x1={-(el.lengthCm ?? 120) / 2}
@@ -1354,14 +1513,26 @@ export function FloorplanCanvas({
 
               <text
                 x={0}
-                y={4}
+                y={el.type === 'wc_drain' ? 2 : 4}
                 textAnchor="middle"
                 fill={el.type === 'bathtub_shower' ? color : '#ffffff'}
                 className="font-mono font-bold pointer-events-none"
-                style={{ fontSize: '9px' }}
+                style={{ fontSize: el.type === 'siphon_box' ? '8px' : '9px' }}
               >
                 {meta?.shortCode ?? 'MEP'}
               </text>
+              {(el.type === 'wc_drain' || el.type === 'drain_pvc') && (
+                <text
+                  x={0}
+                  y={el.type === 'wc_drain' ? 11 : 19}
+                  textAnchor="middle"
+                  fill={el.type === 'wc_drain' ? '#e9d5ff' : '#6d28d9'}
+                  className="font-mono font-bold pointer-events-none"
+                  style={{ fontSize: '7px' }}
+                >
+                  Ø{resolveElementDrainDiameterMm(el, rooms.find((rm) => rm.id === el.roomId)?.roomType)}
+                </text>
+              )}
 
               {el.ip44 && (
                 <g transform="translate(12, -14)" className="pointer-events-none">

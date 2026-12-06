@@ -18,7 +18,11 @@ import {
   getRoomInwardSignY,
   getWallSegments,
 } from './geometry';
-import { MEP_CATALOG_BY_TYPE, TRADE_META } from './mep-catalog';
+import {
+  MEP_CATALOG_BY_TYPE,
+  TRADE_META,
+  resolveElementDrainMount,
+} from './mep-catalog';
 import { computeWetZoneVolumes } from './normative-rules';
 import type { RoutingEngineResult } from './routing-engine';
 
@@ -154,6 +158,12 @@ function getMepBoxSizeM(el: MepElement2D): { w: number; h: number; d: number } {
       d: cmToMeters(el.widthCm ?? 75),
     };
   }
+  if (el.type === 'wc_drain') return { w: 0.38, h: 0.42, d: 0.62 };
+  if (el.type === 'bidet_drain') return { w: 0.36, h: 0.38, d: 0.52 };
+  if (el.type === 'siphon_box') return { w: 0.14, h: 0.04, d: 0.14 };
+  if (el.type === 'drain_pvc' && resolveElementDrainMount(el) === 'floor') {
+    return { w: 0.14, h: 0.04, d: 0.14 };
+  }
   if (el.type === 'cgmp') return { w: 0.45, h: 0.55, d: 0.14 };
   if (el.type === 'boiler_heater') return { w: 0.45, h: 0.78, d: 0.34 };
   if (el.type === 'manifold') return { w: 0.5, h: 0.35, d: 0.12 };
@@ -165,6 +175,20 @@ function getMepBoxSizeM(el: MepElement2D): { w: number; h: number; d: number } {
   }
   if (el.type === 'light_point') return { w: 0.18, h: 0.06, d: 0.18 };
   return { w: 0.12, h: 0.12, d: 0.08 };
+}
+
+function getPipeRadiusM(
+  kind: RouteLineKind,
+  diameterMm?: 32 | 40 | 50 | 110
+): number {
+  if (kind === 'drain_pvc') {
+    if (diameterMm === 110) return 0.048;
+    if (diameterMm === 50) return 0.025;
+    if (diameterMm === 40) return 0.02;
+    if (diameterMm === 32) return 0.016;
+    return 0.024;
+  }
+  return ROUTE_RADIUS_3D[kind];
 }
 
 /**
@@ -420,10 +444,15 @@ export function build3DSceneData(
     const zM = cmToMeters(el.y);
     trackXZ(xM, zM);
     const size = getMepBoxSizeM(el);
-    const yCenterM =
-      el.type === 'bathtub_shower'
-        ? cmToMeters(el.heightFromFloorCm) + size.h / 2
-        : cmToMeters(el.heightFromFloorCm);
+    const isFloorStanding =
+      el.type === 'bathtub_shower' ||
+      el.type === 'wc_drain' ||
+      el.type === 'bidet_drain' ||
+      el.type === 'siphon_box' ||
+      (el.type === 'drain_pvc' && resolveElementDrainMount(el) === 'floor');
+    const yCenterM = isFloorStanding
+      ? cmToMeters(el.heightFromFloorCm) + size.h / 2
+      : cmToMeters(el.heightFromFloorCm);
 
     const catalog = MEP_CATALOG_BY_TYPE[el.type];
     mepItems.push({
@@ -449,21 +478,30 @@ export function build3DSceneData(
       (seg.trade === 'climatizacion' && layerVisibility.routingClima);
     if (!visible || seg.points.length === 0) continue;
 
-    const fromY = cmToMeters(seg.fromZCm ?? 110);
-    const toY = cmToMeters(seg.toZCm ?? 110);
     const baseRunY = cmToMeters(
       seg.routeZCm ?? (routingMode === 'floor' ? 0 : floor.defaultCeilingHeightCm)
     );
     const isUpperWallBandFloor = routingMode === 'floor' && baseRunY >= 2.0;
     const stagger = ROUTE_Y_STAGGER_M[seg.kind];
-    const runY = isUpperWallBandFloor
-      ? Number(Math.min(maxCeilingM - 0.08, baseRunY).toFixed(4))
-      : Number(
-          Math.max(
-            0.02,
-            routingMode === 'floor' ? baseRunY + stagger : baseRunY - stagger
-          ).toFixed(4)
-        );
+    const runY =
+      seg.kind === 'drain_pvc'
+        ? 0.02
+        : isUpperWallBandFloor
+          ? Number(Math.min(maxCeilingM - 0.08, baseRunY).toFixed(4))
+          : Number(
+              Math.max(
+                0.02,
+                routingMode === 'floor' ? baseRunY + stagger : baseRunY - stagger
+              ).toFixed(4)
+            );
+    const fromY =
+      seg.kind === 'drain_pvc' && (seg.fromZCm ?? 0) <= 2
+        ? runY
+        : cmToMeters(seg.fromZCm ?? 110);
+    const toY =
+      seg.kind === 'drain_pvc' && (seg.toZCm ?? 0) <= 2
+        ? runY
+        : cmToMeters(seg.toZCm ?? 110);
 
     const pts3D: Point3D[] = [];
     const first = seg.points[0];
@@ -511,8 +549,11 @@ export function build3DSceneData(
       trade: seg.trade,
       kind: seg.kind,
       label: seg.label,
-      color: ROUTE_COLORS_3D[seg.kind],
-      radiusM: ROUTE_RADIUS_3D[seg.kind],
+      color:
+        seg.kind === 'drain_pvc' && seg.diameterMm === 110
+          ? '#6d28d9'
+          : ROUTE_COLORS_3D[seg.kind],
+      radiusM: getPipeRadiusM(seg.kind, seg.diameterMm),
       points: pts3D,
       netMeters: seg.netMeters,
     });

@@ -10,6 +10,7 @@ import { NumericInput } from '../../../components/ui/SmartInputs';
 import type {
   BackgroundUnderlay,
   DoorSwing,
+  DrainDiameterMm,
   EditorSelection,
   FloorLevel,
   FloorplanQuantityTakeoff,
@@ -36,6 +37,9 @@ import {
   ROOM_TYPE_PRESETS,
   SWITCH_ROCKER_LABELS,
   TRADE_META,
+  isDrainElementType,
+  resolveElementDrainDiameterMm,
+  resolveElementDrainMount,
 } from '../lib/mep-catalog';
 import { NormativeTakeoffTab } from './NormativeTakeoffTab';
 
@@ -441,6 +445,87 @@ export function InspectorPanel({
                 className="rounded border-border"
               />
             </label>
+
+            {isDrainElementType(selectedMep.type) && (() => {
+              const currentRoom = rooms.find((r) => r.id === selectedMep.roomId);
+              const drainMount = resolveElementDrainMount(selectedMep);
+              const drainDiam = resolveElementDrainDiameterMm(
+                selectedMep,
+                currentRoom?.roomType
+              );
+              const diameters: DrainDiameterMm[] = [32, 40, 50, 110];
+              return (
+                <div className="p-2.5 rounded-lg border border-violet-500/30 bg-violet-500/10 space-y-2">
+                  <span className="block text-[11px] font-bold text-violet-800 dark:text-violet-300">
+                    Evacuación (CTE DB-HS 5)
+                  </span>
+                  <div>
+                    <label className="block text-[10px] text-muted-foreground mb-1">
+                      Salida de desagüe
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMep(selectedMep.id, {
+                            drainMount: 'floor',
+                            mount: 'floor',
+                            heightFromFloorCm: 0,
+                          })
+                        }
+                        className={`py-1 px-2 rounded border text-[11px] font-medium transition-colors ${
+                          drainMount === 'floor'
+                            ? 'border-violet-600 bg-violet-600 text-white font-semibold'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Suelo (0 cm)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMep(selectedMep.id, {
+                            drainMount: 'wall',
+                            mount: 'wall',
+                            heightFromFloorCm: 50,
+                          })
+                        }
+                        className={`py-1 px-2 rounded border text-[11px] font-medium transition-colors ${
+                          drainMount === 'wall'
+                            ? 'border-violet-600 bg-violet-600 text-white font-semibold'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Pared (50 cm)
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-muted-foreground mb-1">
+                      Diámetro nominal PVC
+                    </label>
+                    <div className="grid grid-cols-4 gap-1">
+                      {diameters.map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() =>
+                            onUpdateMep(selectedMep.id, { drainDiameterMm: d })
+                          }
+                          className={`py-1 px-1.5 rounded border text-[11px] font-mono transition-colors ${
+                            drainDiam === d
+                              ? 'border-violet-600 bg-violet-600 text-white font-bold'
+                              : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          Ø{d}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
