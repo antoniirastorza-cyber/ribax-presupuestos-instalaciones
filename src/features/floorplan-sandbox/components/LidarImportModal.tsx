@@ -95,22 +95,54 @@ export function LidarImportModal({ floorId, onClose, onImport }: LidarImportModa
           )}
 
           {parsedResult && parsedResult.ok && (
-            <div className="p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{parsedResult.summary}</span>
+            <div className="space-y-2">
+              <div className="p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-2">
+                <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{parsedResult.summary}</span>
+                </div>
+
+                {parsedResult.stats && (
+                  <div className="flex flex-wrap gap-1.5 pl-5 text-[11px] font-mono">
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold">
+                      Estancias: {parsedResult.stats.roomsCount}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-background/80 border border-border text-foreground">
+                      Puertas: {parsedResult.stats.doorsCount}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-background/80 border border-border text-foreground">
+                      Ventanas: {parsedResult.stats.windowsCount}
+                    </span>
+                    {parsedResult.stats.passagesCount > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-background/80 border border-border text-foreground">
+                        Pasos: {parsedResult.stats.passagesCount}
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded bg-background/80 border border-border text-foreground">
+                      Techo: {(parsedResult.stats.ceilingHeightCm / 100).toFixed(2).replace('.', ',')} m
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pl-5">
+                  {parsedResult.rooms.map((r) => (
+                    <span
+                      key={r.id}
+                      className="px-2 py-0.5 rounded bg-background/80 border border-border font-mono text-[11px]"
+                    >
+                      {r.name}: {calculatePolygonAreaM2(r.polygon).toFixed(2)} m² (
+                      {r.polygon.length} paredes)
+                    </span>
+                  ))}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-2 pl-5">
-                {parsedResult.rooms.map((r) => (
-                  <span
-                    key={r.id}
-                    className="px-2 py-0.5 rounded bg-background/80 border border-border font-mono text-[11px]"
-                  >
-                    {r.name}: {calculatePolygonAreaM2(r.polygon).toFixed(2)} m² (
-                    {r.polygon.length} paredes)
-                  </span>
-                ))}
-              </div>
+
+              {parsedResult.reviewHint && (
+                <div className="p-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{parsedResult.reviewHint}</span>
+                </div>
+              )}
             </div>
           )}
         </div>

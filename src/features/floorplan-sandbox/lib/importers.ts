@@ -1,4 +1,6 @@
+import Decimal from 'decimal.js';
 import type {
+  DoorSwing,
   FloorLevel,
   FloorplanProject,
   MepElement2D,
@@ -8,15 +10,29 @@ import type {
   RoomType,
 } from '../types/floorplan';
 import {
+  calculatePolygonAreaM2,
+  calculateSignedPolygonAreaCm2,
+  clampOpeningDistanceCm,
   createLShapePolygon,
   createRectanglePolygon,
   distanceBetween,
   findClosestWallProjection,
   getPolygonBounds,
+  getWallSegments,
+  isPointInPolygon,
   projectOnWall,
   roundCm,
 } from './geometry';
 import { ROOM_TYPE_PRESETS } from './mep-catalog';
+
+export interface LidarImportStats {
+  roomsCount: number;
+  doorsCount: number;
+  windowsCount: number;
+  passagesCount: number;
+  ceilingHeightCm: number;
+  reconstructedFromWallGraph: boolean;
+}
 
 export interface LidarImportSuccess {
   ok: true;
@@ -24,6 +40,8 @@ export interface LidarImportSuccess {
   rooms: Room2D[];
   openings: Opening2D[];
   summary: string;
+  stats?: LidarImportStats;
+  reviewHint?: string;
 }
 
 export interface LidarImportError {
@@ -36,11 +54,17 @@ export type LidarImportResult = LidarImportSuccess | LidarImportError;
 
 interface RawSurface {
   identifier?: string;
+  parentIdentifier?: string;
   category?: unknown;
+  name?: string;
+  type?: string;
   transform?: number[] | number[][];
   dimensions?: number[] | { x?: number; y?: number; z?: number; width?: number; height?: number; length?: number };
   curve?: unknown;
   story?: number;
+  opensInward?: boolean;
+  hingeLeft?: boolean;
+  sillHeight?: number;
 }
 
 interface ParsedTransform2D {
@@ -149,10 +173,507 @@ function parseDimensionsCm(
 }
 
 interface WallSegmentRaw {
+  identifier?: string;
   start: Point2D;
   end: Point2D;
   heightCm: number;
   thicknessCm: number;
+  angleRad: number;
+}
+
+interface ParsedObject2D {
+  categoryRaw: string;
+  xCm: number;
+  yCm: number;
+}
+
+function pointToSegmentInfo(
+  p: Point2D,
+  a: Point2D,
+  b: Point2D
+): { distCm: number; t: number; proj: Point2D } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    return { distCm: distanceBetween(p, a), t: 0, proj: { ...a } };
+  }
+  const tRaw = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+  const t = Math.max(0, Math.min(1, tRaw));
+  const proj = { x: a.x + t * dx, y: a.y + t * dy };
+  return { distCm: Math.hypot(p.x - proj.x, p.y - proj.y), t, proj };
+}
+
+function lineIntersection2D(
+  a1: Point2D,
+  a2: Point2D,
+  b1: Point2D,
+  b2: Point2D
+): { point: Point2D; ta: number; tb: number; sinAngle: number } | null {
+  const dax = a2.x - a1.x;
+  const day = a2.y - a1.y;
+  const dbx = b2.x - b1.x;
+  const dby = b2.y - b1.y;
+  const lenA = Math.hypot(dax, day);
+  const lenB = Math.hypot(dbx, dby);
+  if (lenA < 1e-3 || lenB < 1e-3) return null;
+
+  const denom = dax * dby - day * dbx;
+  const sinAngle = Math.abs(denom) / (lenA * lenB);
+  if (sinAngle < 0.25) return null;
+
+  const dx = b1.x - a1.x;
+  const dy = b1.y - a1.y;
+  const ta = (dx * dby - dy * dbx) / denom;
+  const tb = (dx * day - dy * dax) / denom;
+  return {
+    point: { x: a1.x + ta * dax, y: a1.y + ta * day },
+    ta,
+    tb,
+    sinAngle,
+  };
+}
+
+function extractWallSegmentsFromRaw(
+  wallsRaw: RawSurface[],
+  fallbackHeightCm = 260,
+  fallbackThicknessCm = 12
+): { segments: WallSegmentRaw[]; wallById: Map<string, WallSegmentRaw> } {
+  const segments: WallSegmentRaw[] = [];
+  const wallById = new Map<string, WallSegmentRaw>();
+
+  for (const wall of wallsRaw) {
+    const t = parseTransform4x4(wall.transform);
+    if (!t) continue;
+    const dims = parseDimensionsCm(wall.dimensions);
+    if (dims.widthCm < 10) continue;
+    const halfW = dims.widthCm / 2;
+    const start = {
+      x: roundCm(t.xCm - t.dirX * halfW),
+      y: roundCm(t.yCm - t.dirY * halfW),
+    };
+    const end = {
+      x: roundCm(t.xCm + t.dirX * halfW),
+      y: roundCm(t.yCm + t.dirY * halfW),
+    };
+    const seg: WallSegmentRaw = {
+      identifier: typeof wall.identifier === 'string' ? wall.identifier : undefined,
+      start,
+      end,
+      heightCm: Math.max(180, Math.min(600, dims.heightCm || fallbackHeightCm)),
+      thicknessCm: Math.max(5, Math.min(45, dims.depthCm || fallbackThicknessCm)),
+      angleRad: Math.atan2(end.y - start.y, end.x - start.x),
+    };
+    segments.push(seg);
+    if (seg.identifier) {
+      wallById.set(seg.identifier, seg);
+    }
+  }
+
+  return { segments, wallById };
+}
+
+function simplifyFacePolygon(
+  cycleVerts: Point2D[],
+  vertexDegrees: number[],
+  cycleIndices: number[]
+): Point2D[] {
+  if (cycleVerts.length < 3) return cycleVerts;
+  const result: Point2D[] = [];
+  const n = cycleVerts.length;
+
+  for (let i = 0; i < n; i += 1) {
+    const prev = cycleVerts[(i - 1 + n) % n];
+    const curr = cycleVerts[i];
+    const next = cycleVerts[(i + 1) % n];
+    const deg = vertexDegrees[cycleIndices[i]] ?? 2;
+
+    if (distanceBetween(prev, curr) < 6) {
+      continue;
+    }
+
+    // Conservar intersecciones estructurales (T-junctions) y simplificar solo quiebros < 3° en grado 2
+    if (deg === 2) {
+      const v1x = curr.x - prev.x;
+      const v1y = curr.y - prev.y;
+      const v2x = next.x - curr.x;
+      const v2y = next.y - curr.y;
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 > 1 && l2 > 1) {
+        const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+        if (dot > 0.9986) {
+          continue;
+        }
+      }
+    }
+
+    result.push({ x: roundCm(curr.x), y: roundCm(curr.y) });
+  }
+
+  return result;
+}
+
+/**
+ * Reconstruye estancias individuales cerradas a partir de segmentos sueltos de pared (OpenPlan3D v2 / RoomPlan)
+ * mediante cierre de esquinas, clustering de vértices, división en T/X y extracción de caras mínimas del grafo planar.
+ */
+function reconstructPolygonsFromWallGraph(wallSegments: WallSegmentRaw[]): Point2D[][] {
+  if (wallSegments.length < 3) return [];
+
+  // 1. Copia de trabajo y ajuste de esquinas casi coincidentes hacia su intersección exacta (tol 20 cm)
+  const working = wallSegments.map((s) => ({
+    start: { ...s.start },
+    end: { ...s.end },
+  }));
+
+  const snapCornerDistCm = 20;
+  for (let i = 0; i < working.length; i += 1) {
+    for (let j = i + 1; j < working.length; j += 1) {
+      const a = working[i];
+      const b = working[j];
+      const inter = lineIntersection2D(a.start, a.end, b.start, b.end);
+      if (!inter) continue;
+
+      const daStart = distanceBetween(a.start, inter.point);
+      const daEnd = distanceBetween(a.end, inter.point);
+      const dbStart = distanceBetween(b.start, inter.point);
+      const dbEnd = distanceBetween(b.end, inter.point);
+      const distToSegA = pointToSegmentInfo(inter.point, a.start, a.end).distCm;
+      const distToSegB = pointToSegmentInfo(inter.point, b.start, b.end).distCm;
+
+      if (distToSegA <= snapCornerDistCm && distToSegB <= snapCornerDistCm) {
+        if (daStart <= snapCornerDistCm && daStart <= daEnd) {
+          a.start = { x: roundCm(inter.point.x), y: roundCm(inter.point.y) };
+        } else if (daEnd <= snapCornerDistCm) {
+          a.end = { x: roundCm(inter.point.x), y: roundCm(inter.point.y) };
+        }
+        if (dbStart <= snapCornerDistCm && dbStart <= dbEnd) {
+          b.start = { x: roundCm(inter.point.x), y: roundCm(inter.point.y) };
+        } else if (dbEnd <= snapCornerDistCm) {
+          b.end = { x: roundCm(inter.point.x), y: roundCm(inter.point.y) };
+        }
+      }
+    }
+  }
+
+  // 2. Clustering de vértices cercanos (tol 18 cm) con Union-Find
+  const rawEndpoints: Point2D[] = [];
+  for (const seg of working) {
+    rawEndpoints.push(seg.start, seg.end);
+  }
+
+  const parent = rawEndpoints.map((_, idx) => idx);
+  const findRoot = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let curr = x;
+    while (parent[curr] !== r) {
+      const next = parent[curr];
+      parent[curr] = r;
+      curr = next;
+    }
+    return r;
+  };
+  const union = (a: number, b: number) => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const vertexClusterTolCm = 18;
+  for (let i = 0; i < rawEndpoints.length; i += 1) {
+    for (let j = i + 1; j < rawEndpoints.length; j += 1) {
+      if (distanceBetween(rawEndpoints[i], rawEndpoints[j]) <= vertexClusterTolCm) {
+        union(i, j);
+      }
+    }
+  }
+
+  const clusterGroups = new Map<number, number[]>();
+  for (let i = 0; i < rawEndpoints.length; i += 1) {
+    const root = findRoot(i);
+    const group = clusterGroups.get(root);
+    if (group) group.push(i);
+    else clusterGroups.set(root, [i]);
+  }
+
+  const vertices: Point2D[] = [];
+  const rawToVertexId = new Array<number>(rawEndpoints.length);
+  for (const members of clusterGroups.values()) {
+    let sumX = 0;
+    let sumY = 0;
+    for (const m of members) {
+      sumX += rawEndpoints[m].x;
+      sumY += rawEndpoints[m].y;
+    }
+    const vId = vertices.length;
+    vertices.push({
+      x: roundCm(sumX / members.length),
+      y: roundCm(sumY / members.length),
+    });
+    for (const m of members) {
+      rawToVertexId[m] = vId;
+    }
+  }
+
+  interface GraphEdge {
+    u: number;
+    v: number;
+  }
+
+  let edges: GraphEdge[] = [];
+  for (let i = 0; i < working.length; i += 1) {
+    const u = rawToVertexId[i * 2];
+    const v = rawToVertexId[i * 2 + 1];
+    if (u !== v && distanceBetween(vertices[u], vertices[v]) >= 8) {
+      edges.push({ u, v });
+    }
+  }
+
+  // 3. División en intersecciones en T (< 18 cm del cuerpo de otro segmento)
+  const splitParamsByEdge = new Map<number, Array<{ t: number; vId: number }>>();
+  const tSplitTolCm = 18;
+
+  for (let eIdx = 0; eIdx < edges.length; eIdx += 1) {
+    const edge = edges[eIdx];
+    const a = vertices[edge.u];
+    const b = vertices[edge.v];
+    for (let vId = 0; vId < vertices.length; vId += 1) {
+      if (vId === edge.u || vId === edge.v) continue;
+      const p = vertices[vId];
+      const info = pointToSegmentInfo(p, a, b);
+      if (
+        info.distCm <= tSplitTolCm &&
+        info.t > 0.02 &&
+        info.t < 0.98 &&
+        distanceBetween(p, a) > 12 &&
+        distanceBetween(p, b) > 12
+      ) {
+        const list = splitParamsByEdge.get(eIdx);
+        if (list) list.push({ t: info.t, vId });
+        else splitParamsByEdge.set(eIdx, [{ t: info.t, vId }]);
+      }
+    }
+  }
+
+  if (splitParamsByEdge.size > 0) {
+    const nextEdges: GraphEdge[] = [];
+    for (let eIdx = 0; eIdx < edges.length; eIdx += 1) {
+      const edge = edges[eIdx];
+      const splits = splitParamsByEdge.get(eIdx);
+      if (!splits || splits.length === 0) {
+        nextEdges.push(edge);
+        continue;
+      }
+      splits.sort((s1, s2) => s1.t - s2.t);
+      const chain = [edge.u, ...splits.map((s) => s.vId), edge.v];
+      for (let k = 0; k < chain.length - 1; k += 1) {
+        if (chain[k] !== chain[k + 1]) {
+          nextEdges.push({ u: chain[k], v: chain[k + 1] });
+        }
+      }
+    }
+    edges = nextEdges;
+  }
+
+  // 4. División en cruces propios en X entre pares de aristas sin vértice común
+  const crossSplits = new Map<number, Array<{ t: number; vId: number }>>();
+  const getOrCreateVertex = (pt: Point2D, snapRadiusCm = 10): number => {
+    for (let i = 0; i < vertices.length; i += 1) {
+      if (distanceBetween(vertices[i], pt) <= snapRadiusCm) {
+        return i;
+      }
+    }
+    const id = vertices.length;
+    vertices.push({ x: roundCm(pt.x), y: roundCm(pt.y) });
+    return id;
+  };
+
+  for (let i = 0; i < edges.length; i += 1) {
+    for (let j = i + 1; j < edges.length; j += 1) {
+      const e1 = edges[i];
+      const e2 = edges[j];
+      if (e1.u === e2.u || e1.u === e2.v || e1.v === e2.u || e1.v === e2.v) continue;
+      const inter = lineIntersection2D(
+        vertices[e1.u],
+        vertices[e1.v],
+        vertices[e2.u],
+        vertices[e2.v]
+      );
+      if (!inter) continue;
+      if (inter.ta > 0.03 && inter.ta < 0.97 && inter.tb > 0.03 && inter.tb < 0.97) {
+        const vId = getOrCreateVertex(inter.point, 10);
+        const l1 = crossSplits.get(i) ?? [];
+        l1.push({ t: inter.ta, vId });
+        crossSplits.set(i, l1);
+        const l2 = crossSplits.get(j) ?? [];
+        l2.push({ t: inter.tb, vId });
+        crossSplits.set(j, l2);
+      }
+    }
+  }
+
+  if (crossSplits.size > 0) {
+    const nextEdges: GraphEdge[] = [];
+    for (let eIdx = 0; eIdx < edges.length; eIdx += 1) {
+      const edge = edges[eIdx];
+      const splits = crossSplits.get(eIdx);
+      if (!splits || splits.length === 0) {
+        nextEdges.push(edge);
+        continue;
+      }
+      splits.sort((s1, s2) => s1.t - s2.t);
+      const chain = [edge.u, ...splits.map((s) => s.vId), edge.v];
+      for (let k = 0; k < chain.length - 1; k += 1) {
+        if (chain[k] !== chain[k + 1]) {
+          nextEdges.push({ u: chain[k], v: chain[k + 1] });
+        }
+      }
+    }
+    edges = nextEdges;
+  }
+
+  // 5. Deduplicación de aristas y poda iterativa de vértices grado <= 1 (tabiques sueltos)
+  const dedupedMap = new Map<string, GraphEdge>();
+  for (const e of edges) {
+    if (e.u === e.v) continue;
+    const minV = Math.min(e.u, e.v);
+    const maxV = Math.max(e.u, e.v);
+    const key = `${minV}-${maxV}`;
+    if (!dedupedMap.has(key)) {
+      dedupedMap.set(key, { u: minV, v: maxV });
+    }
+  }
+  let cleanEdges = Array.from(dedupedMap.values());
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const deg = new Array<number>(vertices.length).fill(0);
+    for (const e of cleanEdges) {
+      deg[e.u] += 1;
+      deg[e.v] += 1;
+    }
+    const filtered = cleanEdges.filter((e) => deg[e.u] >= 2 && deg[e.v] >= 2);
+    if (filtered.length !== cleanEdges.length) {
+      cleanEdges = filtered;
+      changed = true;
+    }
+  }
+
+  if (cleanEdges.length < 3) return [];
+
+  const finalDegrees = new Array<number>(vertices.length).fill(0);
+  for (const e of cleanEdges) {
+    finalDegrees[e.u] += 1;
+    finalDegrees[e.v] += 1;
+  }
+
+  // 6. Extracción de caras mínimas interiores por ordenación angular de semi-aristas
+  interface HalfEdge {
+    id: number;
+    from: number;
+    to: number;
+    twin: number;
+    angle: number;
+  }
+
+  const halfEdges: HalfEdge[] = [];
+  const outgoing = new Map<number, number[]>();
+
+  for (const e of cleanEdges) {
+    const idFwd = halfEdges.length;
+    const idRev = idFwd + 1;
+    const pu = vertices[e.u];
+    const pv = vertices[e.v];
+
+    halfEdges.push({
+      id: idFwd,
+      from: e.u,
+      to: e.v,
+      twin: idRev,
+      angle: Math.atan2(pv.y - pu.y, pv.x - pu.x),
+    });
+    halfEdges.push({
+      id: idRev,
+      from: e.v,
+      to: e.u,
+      twin: idFwd,
+      angle: Math.atan2(pu.y - pv.y, pu.x - pv.x),
+    });
+
+    const outU = outgoing.get(e.u) ?? [];
+    outU.push(idFwd);
+    outgoing.set(e.u, outU);
+
+    const outV = outgoing.get(e.v) ?? [];
+    outV.push(idRev);
+    outgoing.set(e.v, outV);
+  }
+
+  const nextPosInOutgoing = new Map<number, number>();
+  for (const [, edgeIds] of outgoing.entries()) {
+    edgeIds.sort((a, b) => halfEdges[a].angle - halfEdges[b].angle);
+    for (let idx = 0; idx < edgeIds.length; idx += 1) {
+      nextPosInOutgoing.set(edgeIds[idx], idx);
+    }
+  }
+
+  const visited = new Array<boolean>(halfEdges.length).fill(false);
+  const candidateFaces: Point2D[][] = [];
+  const seenFaceSignatures = new Set<string>();
+
+  for (let startId = 0; startId < halfEdges.length; startId += 1) {
+    if (visited[startId]) continue;
+
+    const cycleHeIds: number[] = [];
+    const cycleVertIndices: number[] = [];
+    let currId = startId;
+    let validCycle = true;
+    const guardLimit = halfEdges.length + 2;
+
+    while (!visited[currId] && cycleHeIds.length < guardLimit) {
+      visited[currId] = true;
+      const he = halfEdges[currId];
+      cycleHeIds.push(currId);
+      cycleVertIndices.push(he.from);
+
+      const outsAtTo = outgoing.get(he.to);
+      const twinPos = nextPosInOutgoing.get(he.twin);
+      if (!outsAtTo || outsAtTo.length === 0 || twinPos === undefined) {
+        validCycle = false;
+        break;
+      }
+      // Siguiente semi-arista hacia el interior horario en coordenadas SVG (+X der, +Y abajo)
+      const nextIdx = (twinPos - 1 + outsAtTo.length) % outsAtTo.length;
+      currId = outsAtTo[nextIdx];
+      if (currId === startId) break;
+    }
+
+    if (!validCycle || currId !== startId || cycleVertIndices.length < 3) continue;
+
+    const rawPoly = cycleVertIndices.map((vIdx) => vertices[vIdx]);
+    const signedAreaCm2 = calculateSignedPolygonAreaCm2(rawPoly);
+    // Descartar cara exterior infinita (signedArea < 0 en SVG) y micro-caras < 0,5 m² (5000 cm²)
+    if (signedAreaCm2 <= 0) continue;
+
+    const areaM2 = new Decimal(signedAreaCm2).div(10000);
+    if (areaM2.lt(0.5)) continue;
+
+    const simplified = simplifyFacePolygon(rawPoly, finalDegrees, cycleVertIndices);
+    if (simplified.length < 3) continue;
+    if (calculatePolygonAreaM2(simplified) < 0.5) continue;
+
+    const bounds = getPolygonBounds(simplified);
+    const sig = `${Math.round(bounds.minX / 10)}:${Math.round(bounds.minY / 10)}:${Math.round(areaM2.toNumber() * 10)}`;
+    if (seenFaceSignatures.has(sig)) continue;
+    seenFaceSignatures.add(sig);
+
+    candidateFaces.push(simplified);
+  }
+
+  return candidateFaces;
 }
 
 function buildPolygonFromWallSegments(segments: WallSegmentRaw[]): Point2D[] {
@@ -241,8 +762,18 @@ function buildPolygonFromWallSegments(segments: WallSegmentRaw[]): Point2D[] {
   return clean;
 }
 
+function normalizeCategoryText(rawCategory: unknown, fallbackName?: string): string {
+  const catPart =
+    typeof rawCategory === 'string'
+      ? rawCategory
+      : rawCategory && typeof rawCategory === 'object'
+        ? Object.keys(rawCategory as Record<string, unknown>).join(' ')
+        : '';
+  return `${catPart} ${fallbackName ?? ''}`.trim().toLowerCase();
+}
+
 function mapCategoryToRoomType(category: unknown, fallbackName?: string): RoomType {
-  const raw = `${typeof category === 'string' ? category : JSON.stringify(category ?? '')} ${fallbackName ?? ''}`.toLowerCase();
+  const raw = normalizeCategoryText(category, fallbackName);
   if (raw.includes('kitchen') || raw.includes('cocina')) return 'cocina';
   if (raw.includes('bath') || raw.includes('toilet') || raw.includes('bano') || raw.includes('baño')) return 'bano';
   if (raw.includes('bed') || raw.includes('dormitorio')) return 'dormitorio';
@@ -250,6 +781,273 @@ function mapCategoryToRoomType(category: unknown, fallbackName?: string): RoomTy
   if (raw.includes('hall') || raw.includes('corridor') || raw.includes('pasillo')) return 'pasillo';
   if (raw.includes('office') || raw.includes('local')) return 'local';
   return 'otro';
+}
+
+function resolveDoorSwingFromRaw(rawDoor: RawSurface): DoorSwing {
+  if (typeof rawDoor.opensInward === 'boolean' || typeof rawDoor.hingeLeft === 'boolean') {
+    const inward = rawDoor.opensInward !== false;
+    const left = rawDoor.hingeLeft !== false;
+    if (inward && left) return 'inward-left';
+    if (inward && !left) return 'inward-right';
+    if (!inward && left) return 'outward-left';
+    return 'outward-right';
+  }
+  return 'inward-left';
+}
+
+function parseScannedObjects(rawObjects: unknown): ParsedObject2D[] {
+  if (!Array.isArray(rawObjects)) return [];
+  const parsed: ParsedObject2D[] = [];
+  for (const item of rawObjects) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as RawSurface;
+    const t = parseTransform4x4(obj.transform);
+    if (!t) continue;
+    const categoryRaw = normalizeCategoryText(obj.category ?? obj.type, obj.name);
+    if (!categoryRaw) continue;
+    parsed.push({ categoryRaw, xCm: t.xCm, yCm: t.yCm });
+  }
+  return parsed;
+}
+
+const ROOM_BASE_LABELS: Record<RoomType, string> = {
+  bano: 'Baño',
+  dormitorio: 'Dormitorio',
+  salon: 'Salón-Comedor',
+  cocina: 'Cocina',
+  pasillo: 'Pasillo',
+  local: 'Local / Despacho',
+  nave: 'Nave',
+  cuadro: 'Cuarto Cuadro',
+  otro: 'Estancia',
+};
+
+function classifyPolygonRoomType(
+  polygon: Point2D[],
+  objectsInside: ParsedObject2D[],
+  fallbackRootCategory?: unknown,
+  totalRoomsCount = 1
+): RoomType {
+  const cats = objectsInside.map((o) => o.categoryRaw);
+  const has = (kw: string) => cats.some((c) => c.includes(kw));
+  const areaM2 = calculatePolygonAreaM2(polygon);
+
+  if (has('toilet') || has('bathtub') || has('shower')) {
+    return 'bano';
+  }
+  if (
+    has('stove') ||
+    has('refrigerator') ||
+    has('fridge') ||
+    has('dishwasher') ||
+    has('oven')
+  ) {
+    return 'cocina';
+  }
+  if (has('sink') && areaM2 <= 8) {
+    return 'bano';
+  }
+  if (has('bed')) {
+    return 'dormitorio';
+  }
+  if (has('sofa') || has('couch')) {
+    return 'salon';
+  }
+
+  const bounds = getPolygonBounds(polygon);
+  const minSideCm = Math.min(bounds.widthCm, bounds.heightCm);
+  const maxSideCm = Math.max(bounds.widthCm, bounds.heightCm);
+  if (minSideCm > 0 && minSideCm < 135 && maxSideCm / minSideCm >= 1.8) {
+    return 'pasillo';
+  }
+
+  if (totalRoomsCount === 1 && fallbackRootCategory !== undefined) {
+    return mapCategoryToRoomType(fallbackRootCategory);
+  }
+
+  return 'otro';
+}
+
+function anchorOpeningsToRooms(
+  rawObj: Record<string, unknown>,
+  rooms: Room2D[],
+  wallById: Map<string, WallSegmentRaw>,
+  floorId: string
+): { openings: Opening2D[]; doorsCount: number; windowsCount: number; passagesCount: number } {
+  const rawDoors = Array.isArray(rawObj.doors) ? (rawObj.doors as RawSurface[]) : [];
+  const rawWindows = Array.isArray(rawObj.windows) ? (rawObj.windows as RawSurface[]) : [];
+  const rawPassages = Array.isArray(rawObj.openings) ? (rawObj.openings as RawSurface[]) : [];
+
+  const openings: Opening2D[] = [];
+  const seenSourceIds = new Set<string>();
+  let doorsCount = 0;
+  let windowsCount = 0;
+  let passagesCount = 0;
+
+  const projectOpeningBest = (
+    center: Point2D,
+    parentWallId: string | undefined,
+    widthCm: number
+  ): {
+    roomId: string;
+    wallIndex: number;
+    distanceFromCornerCm: number;
+    x: number;
+    y: number;
+  } | null => {
+    type AnchorCand = {
+      roomId: string;
+      wallIndex: number;
+      distanceFromCornerCm: number;
+      distToWallCm: number;
+      x: number;
+      y: number;
+    };
+    const parentWall = parentWallId ? wallById.get(parentWallId) : undefined;
+    let bestParallel: AnchorCand | null = null;
+    let bestAny: AnchorCand | null = null;
+
+    for (const room of rooms) {
+      const segs = getWallSegments(room.polygon);
+      for (const seg of segs) {
+        const info = pointToSegmentInfo(center, seg.start, seg.end);
+        const rawDist = roundCm(info.t * seg.lengthCm);
+        const clampedDist = clampOpeningDistanceCm(rawDist, seg.lengthCm, widthCm);
+        const proj = projectOnWall(room.polygon, seg.wallIndex, clampedDist, 0);
+
+        const cand = {
+          roomId: room.id,
+          wallIndex: seg.wallIndex,
+          distanceFromCornerCm: proj.clampedDistanceCm,
+          distToWallCm: info.distCm,
+          x: proj.x,
+          y: proj.y,
+        };
+
+        if (parentWall) {
+          const cosDiff = Math.abs(Math.cos(seg.angleRad - parentWall.angleRad));
+          if (
+            cosDiff >= 0.85 &&
+            info.distCm <= 45 &&
+            (!bestParallel || cand.distToWallCm < bestParallel.distToWallCm)
+          ) {
+            bestParallel = cand;
+          }
+        }
+
+        if (!bestAny || cand.distToWallCm < bestAny.distToWallCm) {
+          bestAny = cand;
+        }
+      }
+    }
+
+    const chosen = bestParallel ?? bestAny;
+    return chosen
+      ? {
+          roomId: chosen.roomId,
+          wallIndex: chosen.wallIndex,
+          distanceFromCornerCm: chosen.distanceFromCornerCm,
+          x: chosen.x,
+          y: chosen.y,
+        }
+      : null;
+  };
+
+  for (const door of rawDoors) {
+    if (door.identifier) {
+      if (seenSourceIds.has(`door:${door.identifier}`)) continue;
+      seenSourceIds.add(`door:${door.identifier}`);
+    }
+    const t = parseTransform4x4(door.transform);
+    if (!t) continue;
+    const dims = parseDimensionsCm(door.dimensions);
+    const widthCm = Math.max(60, Math.min(240, dims.widthCm || 82));
+    const anchored = projectOpeningBest({ x: t.xCm, y: t.yCm }, door.parentIdentifier, widthCm);
+    doorsCount += 1;
+    openings.push({
+      id: makeId('op'),
+      floorId,
+      roomId: anchored?.roomId,
+      kind: 'door',
+      wallIndex: anchored?.wallIndex,
+      distanceFromCornerCm: anchored?.distanceFromCornerCm,
+      x: anchored ? anchored.x : t.xCm,
+      y: anchored ? anchored.y : t.yCm,
+      widthCm,
+      depthCm: 12,
+      heightCm: Math.max(180, Math.min(260, dims.heightCm || 203)),
+      sillHeightCm: 0,
+      doorSwing: resolveDoorSwingFromRaw(door),
+      label: 'Puerta LiDAR',
+    });
+  }
+
+  for (const win of rawWindows) {
+    if (win.identifier) {
+      if (seenSourceIds.has(`win:${win.identifier}`)) continue;
+      seenSourceIds.add(`win:${win.identifier}`);
+    }
+    const t = parseTransform4x4(win.transform);
+    if (!t) continue;
+    const dims = parseDimensionsCm(win.dimensions);
+    const widthCm = Math.max(40, Math.min(400, dims.widthCm || 120));
+    const heightCm = Math.max(40, Math.min(240, dims.heightCm || 120));
+    const anchored = projectOpeningBest({ x: t.xCm, y: t.yCm }, win.parentIdentifier, widthCm);
+    const explicitSillCm =
+      typeof win.sillHeight === 'number' && Number.isFinite(win.sillHeight)
+        ? Math.max(0, roundCm(win.sillHeight * 100))
+        : null;
+    const sillGuess = Math.max(0, roundCm(t.elevCm - heightCm / 2));
+    const sillHeightCm =
+      explicitSillCm !== null ? explicitSillCm : sillGuess <= 200 ? sillGuess : 95;
+
+    windowsCount += 1;
+    openings.push({
+      id: makeId('op'),
+      floorId,
+      roomId: anchored?.roomId,
+      kind: 'window',
+      wallIndex: anchored?.wallIndex,
+      distanceFromCornerCm: anchored?.distanceFromCornerCm,
+      x: anchored ? anchored.x : t.xCm,
+      y: anchored ? anchored.y : t.yCm,
+      widthCm,
+      depthCm: 15,
+      heightCm,
+      sillHeightCm,
+      label: 'Ventana LiDAR',
+    });
+  }
+
+  for (const pass of rawPassages) {
+    if (pass.identifier) {
+      if (seenSourceIds.has(`pass:${pass.identifier}`)) continue;
+      seenSourceIds.add(`pass:${pass.identifier}`);
+    }
+    const t = parseTransform4x4(pass.transform);
+    if (!t) continue;
+    const dims = parseDimensionsCm(pass.dimensions);
+    const widthCm = Math.max(60, Math.min(300, dims.widthCm || 90));
+    const anchored = projectOpeningBest({ x: t.xCm, y: t.yCm }, pass.parentIdentifier, widthCm);
+    passagesCount += 1;
+    openings.push({
+      id: makeId('op'),
+      floorId,
+      roomId: anchored?.roomId,
+      kind: 'passage',
+      wallIndex: anchored?.wallIndex,
+      distanceFromCornerCm: anchored?.distanceFromCornerCm,
+      x: anchored ? anchored.x : t.xCm,
+      y: anchored ? anchored.y : t.yCm,
+      widthCm,
+      depthCm: 12,
+      heightCm: Math.max(180, Math.min(260, dims.heightCm || 210)),
+      sillHeightCm: 0,
+      label: 'Paso LiDAR',
+    });
+  }
+
+  return { openings, doorsCount, windowsCount, passagesCount };
 }
 
 function convertCapturedRoom(
@@ -260,19 +1058,7 @@ function convertCapturedRoom(
   const wallsRaw = Array.isArray(rawRoom.walls) ? (rawRoom.walls as RawSurface[]) : [];
   if (wallsRaw.length === 0) return null;
 
-  const wallSegments: WallSegmentRaw[] = [];
-  for (const wall of wallsRaw) {
-    const t = parseTransform4x4(wall.transform);
-    if (!t) continue;
-    const dims = parseDimensionsCm(wall.dimensions);
-    const halfW = dims.widthCm / 2;
-    wallSegments.push({
-      start: { x: roundCm(t.xCm - t.dirX * halfW), y: roundCm(t.yCm - t.dirY * halfW) },
-      end: { x: roundCm(t.xCm + t.dirX * halfW), y: roundCm(t.yCm + t.dirY * halfW) },
-      heightCm: Math.max(200, Math.min(600, dims.heightCm || 260)),
-      thicknessCm: Math.max(8, Math.min(45, dims.depthCm || 12)),
-    });
-  }
+  const { segments: wallSegments } = extractWallSegmentsFromRaw(wallsRaw, 260, 12);
 
   if (wallSegments.length === 0) return null;
 
@@ -295,6 +1081,7 @@ function convertCapturedRoom(
 
   const rawDoors = Array.isArray(rawRoom.doors) ? (rawRoom.doors as RawSurface[]) : [];
   const rawWindows = Array.isArray(rawRoom.windows) ? (rawRoom.windows as RawSurface[]) : [];
+  const rawPassages = Array.isArray(rawRoom.openings) ? (rawRoom.openings as RawSurface[]) : [];
   const openings: Opening2D[] = [];
 
   for (const door of rawDoors) {
@@ -315,7 +1102,7 @@ function convertCapturedRoom(
       depthCm: 12,
       heightCm: Math.max(180, Math.min(260, dims.heightCm || 203)),
       sillHeightCm: 0,
-      doorSwing: 'inward-left',
+      doorSwing: resolveDoorSwingFromRaw(door),
       label: 'Puerta LiDAR',
     });
   }
@@ -326,6 +1113,10 @@ function convertCapturedRoom(
     const dims = parseDimensionsCm(win.dimensions);
     const proj = findClosestWallProjection({ x: t.xCm, y: t.yCm }, polygon);
     const heightCm = Math.max(40, Math.min(240, dims.heightCm || 120));
+    const explicitSillCm =
+      typeof win.sillHeight === 'number' && Number.isFinite(win.sillHeight)
+        ? Math.max(0, roundCm(win.sillHeight * 100))
+        : null;
     // En RoomPlan t.elevCm es el centro vertical de la ventana respecto al suelo
     const sillGuess = Math.max(0, roundCm(t.elevCm - heightCm / 2));
     openings.push({
@@ -340,8 +1131,30 @@ function convertCapturedRoom(
       widthCm: Math.max(40, Math.min(400, dims.widthCm || 120)),
       depthCm: 15,
       heightCm,
-      sillHeightCm: sillGuess <= 200 ? sillGuess : 95,
+      sillHeightCm: explicitSillCm !== null ? explicitSillCm : sillGuess <= 200 ? sillGuess : 95,
       label: 'Ventana LiDAR',
+    });
+  }
+
+  for (const pass of rawPassages) {
+    const t = parseTransform4x4(pass.transform);
+    if (!t) continue;
+    const dims = parseDimensionsCm(pass.dimensions);
+    const proj = findClosestWallProjection({ x: t.xCm, y: t.yCm }, polygon);
+    openings.push({
+      id: makeId('op'),
+      floorId,
+      roomId,
+      kind: 'passage',
+      wallIndex: proj?.wallIndex,
+      distanceFromCornerCm: proj?.distanceFromCornerCm,
+      x: proj ? proj.projectedPoint.x : t.xCm,
+      y: proj ? proj.projectedPoint.y : t.yCm,
+      widthCm: Math.max(60, Math.min(300, dims.widthCm || 90)),
+      depthCm: 12,
+      heightCm: Math.max(180, Math.min(260, dims.heightCm || 210)),
+      sillHeightCm: 0,
+      label: 'Paso LiDAR',
     });
   }
 
@@ -505,6 +1318,141 @@ export function parseLidarScanJson(
   const isRoomPlanStructure = Boolean(roomsArray && roomsArray.some((r) => Array.isArray(r.walls)));
 
   if (hasRootWalls || isRoomPlanStructure) {
+    const rawWallsRoot = hasRootWalls ? (obj.walls as RawSurface[]) : [];
+    const hasEmptySectionsAndFloors =
+      hasRootWalls &&
+      (!Array.isArray(obj.sections) || obj.sections.length === 0) &&
+      (!Array.isArray(obj.floors) || obj.floors.length === 0);
+
+    const isOpenPlanV2Signals = Boolean(
+      obj.defaults ||
+        Array.isArray(obj.floors) ||
+        Array.isArray(obj.sections) ||
+        Array.isArray(obj.openings) ||
+        (Array.isArray(obj.doors) &&
+          (obj.doors as RawSurface[]).some(
+            (d) => typeof d.opensInward === 'boolean' || typeof d.hingeLeft === 'boolean'
+          )) ||
+        (Array.isArray(obj.windows) &&
+          (obj.windows as RawSurface[]).some((w) => typeof w.sillHeight === 'number'))
+    );
+
+    // Reconstrucción multi-estancia por grafo planar cuando walls[] trae segmentos independientes sin sections/floors
+    if (hasEmptySectionsAndFloors && rawWallsRoot.length >= 4) {
+      const defaults =
+        obj.defaults && typeof obj.defaults === 'object'
+          ? (obj.defaults as Record<string, unknown>)
+          : {};
+      const defaultCeilingCm =
+        typeof defaults.ceilingHeight === 'number' &&
+        Number.isFinite(defaults.ceilingHeight) &&
+        defaults.ceilingHeight > 1.5
+          ? roundCm(defaults.ceilingHeight * 100)
+          : undefined;
+      const defaultThicknessCm =
+        typeof defaults.interiorWallThickness === 'number' &&
+        Number.isFinite(defaults.interiorWallThickness) &&
+        defaults.interiorWallThickness > 0.03
+          ? roundCm(defaults.interiorWallThickness * 100)
+          : undefined;
+
+      const { segments, wallById } = extractWallSegmentsFromRaw(
+        rawWallsRoot,
+        defaultCeilingCm ?? 260,
+        defaultThicknessCm ?? 12
+      );
+      const polygons = reconstructPolygonsFromWallGraph(segments);
+
+      if (polygons.length > 0) {
+        const avgWallHeightCm =
+          defaultCeilingCm ??
+          roundCm(segments.reduce((acc, w) => acc + w.heightCm, 0) / segments.length);
+        const avgWallThicknessCm =
+          defaultThicknessCm ??
+          roundCm(segments.reduce((acc, w) => acc + w.thicknessCm, 0) / segments.length);
+
+        const scannedObjects = parseScannedObjects(obj.objects);
+        const objectsByRoomIdx = polygons.map(() => [] as ParsedObject2D[]);
+
+        for (const scObj of scannedObjects) {
+          let assignedIdx = polygons.findIndex((poly) =>
+            isPointInPolygon({ x: scObj.xCm, y: scObj.yCm }, poly)
+          );
+          if (assignedIdx < 0) {
+            let bestDist = 15;
+            for (let idx = 0; idx < polygons.length; idx += 1) {
+              const proj = findClosestWallProjection({ x: scObj.xCm, y: scObj.yCm }, polygons[idx]);
+              if (proj && proj.distanceToWallCm <= bestDist) {
+                bestDist = proj.distanceToWallCm;
+                assignedIdx = idx;
+              }
+            }
+          }
+          if (assignedIdx >= 0) {
+            objectsByRoomIdx[assignedIdx].push(scObj);
+          }
+        }
+
+        const rawTypes = polygons.map((poly, idx) =>
+          classifyPolygonRoomType(poly, objectsByRoomIdx[idx], obj.category, polygons.length)
+        );
+        const typeTotals = new Map<RoomType, number>();
+        for (const rt of rawTypes) {
+          typeTotals.set(rt, (typeTotals.get(rt) ?? 0) + 1);
+        }
+        const typeCounters = new Map<RoomType, number>();
+
+        const reconstructedRooms: Room2D[] = polygons.map((polygon, idx) => {
+          const roomType = rawTypes[idx];
+          const countForType = typeTotals.get(roomType) ?? 1;
+          const nextIdx = (typeCounters.get(roomType) ?? 0) + 1;
+          typeCounters.set(roomType, nextIdx);
+          const baseName = ROOM_BASE_LABELS[roomType];
+          const name = countForType > 1 ? `${baseName} ${nextIdx}` : baseName;
+          const preset = ROOM_TYPE_PRESETS[roomType];
+
+          return {
+            id: makeId('room'),
+            name,
+            floorId,
+            roomType,
+            polygon,
+            ceilingHeightCm: avgWallHeightCm || 260,
+            wallThicknessCm: avgWallThicknessCm || preset.defaultWallThicknessCm,
+            color: preset.color,
+          };
+        });
+
+        const anchored = anchorOpeningsToRooms(obj, reconstructedRooms, wallById, floorId);
+        const normalized = normalizeImportedGeometry(reconstructedRooms, anchored.openings);
+        const detectedFormat: 'roomplan' | 'openplan3d' = isOpenPlanV2Signals
+          ? 'openplan3d'
+          : 'roomplan';
+        const ceilingMetersLabel = ((avgWallHeightCm || 260) / 100).toFixed(2).replace('.', ',');
+
+        return {
+          ok: true,
+          format: detectedFormat,
+          rooms: normalized.rooms,
+          openings: normalized.openings,
+          summary: `Reconstruidas ${normalized.rooms.length} estancia(s) cerrada(s), ${anchored.doorsCount} puerta(s) y ${anchored.windowsCount} ventana(s) (techo ${ceilingMetersLabel} m).`,
+          stats: {
+            roomsCount: normalized.rooms.length,
+            doorsCount: anchored.doorsCount,
+            windowsCount: anchored.windowsCount,
+            passagesCount: anchored.passagesCount,
+            ceilingHeightCm: avgWallHeightCm || 260,
+            reconstructedFromWallGraph: true,
+          },
+          reviewHint:
+            normalized.rooms.length > 1
+              ? 'Revisa posibles pasos abiertos o arcos entre estancias que el escaneo LiDAR haya cerrado como tabique; puedes cambiar o añadir huecos desde "Hueco sin puerta".'
+              : undefined,
+        };
+      }
+    }
+
+    // Respaldo clásico (RoomPlan CapturedStructure por rooms[] o escaneo parcial sin ciclos cerrados)
     const sourceRooms = hasRootWalls ? [obj] : (roomsArray ?? []);
     const convertedRooms: Room2D[] = [];
     const convertedOpenings: Opening2D[] = [];
@@ -520,18 +1468,30 @@ export function parseLidarScanJson(
     if (convertedRooms.length === 0) {
       return {
         ok: false,
-        error: 'Se detectó formato Apple RoomPlan, pero no contenía paredes válidas con transform y dimensions.',
+        error: 'Se detectó formato Apple RoomPlan / OpenPlan3D, pero no contenía paredes válidas con transform y dimensions.',
         hint: 'Cada elemento en "walls" debe incluir matriz "transform" (16 números) y "dimensions" ([ancho, alto, grosor] en metros).',
       };
     }
 
     const normalized = normalizeImportedGeometry(convertedRooms, convertedOpenings);
+    const doorsCount = normalized.openings.filter((o) => o.kind === 'door').length;
+    const windowsCount = normalized.openings.filter((o) => o.kind === 'window').length;
+    const passagesCount = normalized.openings.filter((o) => o.kind === 'passage').length;
+
     return {
       ok: true,
-      format: 'roomplan',
+      format: isOpenPlanV2Signals ? 'openplan3d' : 'roomplan',
       rooms: normalized.rooms,
       openings: normalized.openings,
       summary: `Importadas ${normalized.rooms.length} estancia(s) y ${normalized.openings.length} puerta(s)/ventana(s) desde Apple RoomPlan.`,
+      stats: {
+        roomsCount: normalized.rooms.length,
+        doorsCount,
+        windowsCount,
+        passagesCount,
+        ceilingHeightCm: normalized.rooms[0]?.ceilingHeightCm ?? 260,
+        reconstructedFromWallGraph: false,
+      },
     };
   }
 
