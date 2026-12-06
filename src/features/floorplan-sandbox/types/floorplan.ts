@@ -257,6 +257,7 @@ export interface ComputedRouteSegment {
   fromZCm?: number;
   toZCm?: number;
   routeZCm?: number;
+  ceilingLegStartIndex?: number;
   horizontalMeters: number;
   verticalMeters: number;
   netMeters: number;

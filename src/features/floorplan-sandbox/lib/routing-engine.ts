@@ -100,6 +100,15 @@ function getFloorAnchorFallback(rooms: Room2D[], openings: Opening2D[]): Point2D
   return { x: 100, y: 100 };
 }
 
+/**
+ * Cota reglamentaria de franja alta en pared (REBT ITC-BT-19 / ITC-BT-21) en modo Sin falso techo:
+ * 20–30 cm bajo techo, siempre por encima de los dinteles estándar de puertas (203 cm) y pasos (210 cm).
+ */
+export function getUpperWallBandCm(ceilingHeightCm: number): number {
+  const safeCeiling = Math.max(220, ceilingHeightCm);
+  return Math.min(safeCeiling - 10, Math.max(220, safeCeiling - 25));
+}
+
 function getRoomEntryNode(
   room: Room2D,
   openings: Opening2D[],
@@ -108,7 +117,7 @@ function getRoomEntryNode(
   const door = openings.find(
     (op) => op.roomId === room.id && (op.kind === 'door' || op.kind === 'passage')
   );
-  const heightCm = Math.max(210, ceilingHeightCm - 30);
+  const heightCm = getUpperWallBandCm(ceilingHeightCm);
   if (door) {
     // Anclar junto a la jamba del hueco sobre la pared (evitar centro del vano o centro vacío)
     if (door.wallIndex !== undefined) {
@@ -136,12 +145,19 @@ function getRoomEntryNode(
   return { point: { x: wallCorner.x, y: wallCorner.y }, heightCm };
 }
 
-function doesSpanCrossFloorOpening(
+function getOpeningVerticalSpanCm(op: Opening2D): { bottomCm: number; topCm: number } {
+  const bottomCm = op.kind === 'window' ? (op.sillHeightCm ?? 95) : 0;
+  return { bottomCm, topCm: bottomCm + op.heightCm };
+}
+
+function doesSpanCrossOpeningAtElevation(
   roomId: string,
   wallIndex: number,
   d1: number,
   d2: number,
-  openings: Opening2D[]
+  openings: Opening2D[],
+  ceilingHeightCm = 260,
+  isUpperWallBand = false
 ): Opening2D | undefined {
   const minD = Math.min(d1, d2);
   const maxD = Math.max(d1, d2);
@@ -149,9 +165,21 @@ function doesSpanCrossFloorOpening(
     if (
       op.roomId !== roomId ||
       op.wallIndex !== wallIndex ||
-      op.distanceFromCornerCm === undefined ||
-      (op.kind !== 'door' && op.kind !== 'passage')
+      op.distanceFromCornerCm === undefined
     ) {
+      continue;
+    }
+    if (isUpperWallBand) {
+      // En franja alta (20-30 cm bajo techo), puertas (203 cm) y pasos (210 cm) quedan por debajo;
+      // solo bloquea el paso horizontal un hueco que suba prácticamente hasta el techo.
+      if (op.kind !== 'door' && op.kind !== 'passage' && op.kind !== 'window') {
+        continue;
+      }
+      const { topCm } = getOpeningVerticalSpanCm(op);
+      if (topCm < ceilingHeightCm - 10) {
+        continue;
+      }
+    } else if (op.kind !== 'door' && op.kind !== 'passage') {
       continue;
     }
     if (op.distanceFromCornerCm > minD && op.distanceFromCornerCm < maxD) {
@@ -163,8 +191,8 @@ function doesSpanCrossFloorOpening(
 
 /**
  * Construye una polilínea pegada al perímetro interior de la estancia cuando origen y destino
- * descansan sobre paredes del mismo recinto, evitando cruzar el centro vacío y el vano de puertas
- * en modo 'floor' (Sin falso techo).
+ * descansan sobre paredes del mismo recinto, evitando cruzar el centro vacío y optimizando
+ * los dinteles en modo 'floor' (Sin falso techo).
  */
 export function buildPerimeterRoomPath(
   room: Room2D,
@@ -172,7 +200,12 @@ export function buildPerimeterRoomPath(
   to: Point2D,
   openings: Opening2D[],
   routingMode: RoutingMode,
-  parallelOffsetCm = 0
+  parallelOffsetCm = 0,
+  options?: {
+    routeZCm?: number;
+    ceilingHeightCm?: number;
+    isUpperWallBand?: boolean;
+  }
 ): { points: Point2D[]; avoidsFloorVoid: boolean; crossedOpeningTopCm?: number } | null {
   const segments = getWallSegments(room.polygon);
   if (segments.length < 3) return null;
@@ -181,6 +214,10 @@ export function buildPerimeterRoomPath(
   const pTo = findClosestWallProjection(to, room.polygon);
   if (!pFrom || !pTo) return null;
   if (pFrom.distanceToWallCm > 20 || pTo.distanceToWallCm > 20) return null;
+
+  const ceilingHeightCm = options?.ceilingHeightCm ?? room.ceilingHeightCm ?? 260;
+  const isUpperWallBand = Boolean(options?.isUpperWallBand);
+  const routeZCm = options?.routeZCm ?? (isUpperWallBand ? getUpperWallBandCm(ceilingHeightCm) : 0);
 
   const insetCm = parallelOffsetCm;
   const offsetOnSeg = (pt: Point2D, wallIndex: number): Point2D => {
@@ -208,16 +245,18 @@ export function buildPerimeterRoomPath(
       if (sameDir) {
         lengthCm = Math.abs(pTo.distanceFromCornerCm - pFrom.distanceFromCornerCm);
         if (routingMode === 'floor') {
-          const op = doesSpanCrossFloorOpening(
+          const op = doesSpanCrossOpeningAtElevation(
             room.id,
             pFrom.wallIndex,
             pFrom.distanceFromCornerCm,
             pTo.distanceFromCornerCm,
-            openings
+            openings,
+            ceilingHeightCm,
+            isUpperWallBand
           );
           if (op) {
             crossesFloorOpening = true;
-            maxCrossedTopCm = Math.max(maxCrossedTopCm, op.heightCm);
+            maxCrossedTopCm = Math.max(maxCrossedTopCm, getOpeningVerticalSpanCm(op).topCm);
           }
         }
         pts.push(offsetOnSeg(pTo.projectedPoint, pTo.wallIndex));
@@ -238,16 +277,18 @@ export function buildPerimeterRoomPath(
         const segLen = Math.abs(pTo.distanceFromCornerCm - currDist);
         lengthCm += segLen;
         if (routingMode === 'floor') {
-          const op = doesSpanCrossFloorOpening(
+          const op = doesSpanCrossOpeningAtElevation(
             room.id,
             currWall,
             currDist,
             pTo.distanceFromCornerCm,
-            openings
+            openings,
+            ceilingHeightCm,
+            isUpperWallBand
           );
           if (op) {
             crossesFloorOpening = true;
-            maxCrossedTopCm = Math.max(maxCrossedTopCm, op.heightCm);
+            maxCrossedTopCm = Math.max(maxCrossedTopCm, getOpeningVerticalSpanCm(op).topCm);
           }
         }
         pts.push(offsetOnSeg(pTo.projectedPoint, currWall));
@@ -256,16 +297,18 @@ export function buildPerimeterRoomPath(
 
       lengthCm += Math.abs(targetEndDist - currDist);
       if (routingMode === 'floor') {
-        const op = doesSpanCrossFloorOpening(
+        const op = doesSpanCrossOpeningAtElevation(
           room.id,
           currWall,
           currDist,
           targetEndDist,
-          openings
+          openings,
+          ceilingHeightCm,
+          isUpperWallBand
         );
         if (op) {
           crossesFloorOpening = true;
-          maxCrossedTopCm = Math.max(maxCrossedTopCm, op.heightCm);
+          maxCrossedTopCm = Math.max(maxCrossedTopCm, getOpeningVerticalSpanCm(op).topCm);
         }
       }
 
@@ -279,16 +322,18 @@ export function buildPerimeterRoomPath(
         const segLen = Math.abs(pTo.distanceFromCornerCm - currDist);
         lengthCm += segLen;
         if (routingMode === 'floor') {
-          const op = doesSpanCrossFloorOpening(
+          const op = doesSpanCrossOpeningAtElevation(
             room.id,
             currWall,
             currDist,
             pTo.distanceFromCornerCm,
-            openings
+            openings,
+            ceilingHeightCm,
+            isUpperWallBand
           );
           if (op) {
             crossesFloorOpening = true;
-            maxCrossedTopCm = Math.max(maxCrossedTopCm, op.heightCm);
+            maxCrossedTopCm = Math.max(maxCrossedTopCm, getOpeningVerticalSpanCm(op).topCm);
           }
         }
         pts.push(offsetOnSeg(pTo.projectedPoint, currWall));
@@ -302,17 +347,22 @@ export function buildPerimeterRoomPath(
   const fwd = buildDirectional(true);
   const bwd = buildDirectional(false);
 
-  // En modo 'floor' (sin falso techo), preferir siempre el camino perimetral que NO cruza puertas/pasos
-  let chosen = fwd;
-  if (routingMode === 'floor') {
-    if (fwd.crossesFloorOpening && !bwd.crossesFloorOpening) {
-      chosen = bwd;
-    } else if (!fwd.crossesFloorOpening && bwd.crossesFloorOpening) {
-      chosen = fwd;
-    } else {
-      chosen = bwd.lengthCm < fwd.lengthCm ? bwd : fwd;
+  const getEffectiveCostCm = (dir: ReturnType<typeof buildDirectional>): number => {
+    if (routingMode !== 'floor' || !dir.crossesFloorOpening) {
+      return dir.lengthCm;
     }
+    const lintelHeight = dir.maxCrossedTopCm + 10;
+    const detourVerticalCm = Math.max(0, lintelHeight - routeZCm) * 2;
+    return new Decimal(dir.lengthCm).plus(detourVerticalCm).toNumber();
+  };
+
+  let chosen = fwd;
+  if (routingMode === 'floor' && !isUpperWallBand) {
+    // En zócalo/roza baja, elegir el recorrido con menor longitud total real (evitando vueltas
+    // absurdas por el perímetro opuesto si cruzar sobre el dintel resulta más corto).
+    chosen = getEffectiveCostCm(bwd) < getEffectiveCostCm(fwd) ? bwd : fwd;
   } else {
+    // En falso techo o franja alta de pared (C1 sobre dinteles), elegir el tramo perimetral más corto.
     chosen = bwd.lengthCm < fwd.lengthCm ? bwd : fwd;
   }
 
@@ -382,8 +432,13 @@ function computeDetourAndVertical(
           verticalCm = verticalCm.plus(
             new Decimal(lintelHeight).minus(routeZCm).times(2)
           );
-        } else if (routingMode === 'floor' && op.kind === 'window' && routeZCm >= opBottom) {
+        } else if (routingMode === 'floor' && op.kind === 'window' && routeZCm >= opBottom && routeZCm < opTop) {
           verticalCm = verticalCm.plus(new Decimal(20));
+        } else if (routingMode === 'floor' && (op.kind === 'door' || op.kind === 'passage') && routeZCm < opTop) {
+          const lintelHeight = opTop + 10;
+          verticalCm = verticalCm.plus(
+            new Decimal(lintelHeight).minus(routeZCm).times(2)
+          );
         }
       }
     }
@@ -432,20 +487,75 @@ function createRouteSegment(params: {
   toEl?: MepElement2D;
   usesProvisionalOrigin?: boolean;
 }): ComputedRouteSegment {
-  const perimeterCandidate = params.room
+  const isUpperWallBand =
+    params.routingMode === 'floor' && params.kind === 'elec_c1_lighting';
+  const roomCeilingCm = params.room?.ceilingHeightCm ?? 260;
+
+  let perimeterCandidate = params.room
     ? buildPerimeterRoomPath(
         params.room,
         params.fromPos,
         params.toPos,
         params.openings,
         params.routingMode,
-        params.parallelOffsetCm ?? 0
+        params.parallelOffsetCm ?? 0,
+        {
+          routeZCm: params.routeZCm,
+          ceilingHeightCm: roomCeilingCm,
+          isUpperWallBand,
+        }
       )
     : null;
 
-  const points =
-    perimeterCandidate?.points ??
-    buildOrthogonalPath(params.fromPos, params.toPos, params.parallelOffsetCm ?? 0);
+  let ceilingLegStartIndex: number | undefined;
+  let points: Point2D[];
+
+  if (perimeterCandidate) {
+    points = perimeterCandidate.points;
+  } else if (params.room && isUpperWallBand) {
+    const pFrom = findClosestWallProjection(params.fromPos, params.room.polygon);
+    const pTo = findClosestWallProjection(params.toPos, params.room.polygon);
+    if (pFrom && pTo && pFrom.distanceToWallCm <= 20 && pTo.distanceToWallCm > 20) {
+      const wallCandidate = buildPerimeterRoomPath(
+        params.room,
+        params.fromPos,
+        pTo.projectedPoint,
+        params.openings,
+        params.routingMode,
+        params.parallelOffsetCm ?? 0,
+        {
+          routeZCm: params.routeZCm,
+          ceilingHeightCm: roomCeilingCm,
+          isUpperWallBand: true,
+        }
+      );
+      if (wallCandidate && wallCandidate.points.length > 0) {
+        perimeterCandidate = wallCandidate;
+        const pivot = wallCandidate.points[wallCandidate.points.length - 1];
+        const ceilingLeg = buildOrthogonalPath(pivot, params.toPos, 0);
+        ceilingLegStartIndex = wallCandidate.points.length - 1;
+        points = [...wallCandidate.points, ...ceilingLeg.slice(1)];
+      } else {
+        points = buildOrthogonalPath(
+          params.fromPos,
+          params.toPos,
+          params.parallelOffsetCm ?? 0
+        );
+      }
+    } else {
+      points = buildOrthogonalPath(
+        params.fromPos,
+        params.toPos,
+        params.parallelOffsetCm ?? 0
+      );
+    }
+  } else {
+    points = buildOrthogonalPath(
+      params.fromPos,
+      params.toPos,
+      params.parallelOffsetCm ?? 0
+    );
+  }
 
   let horizCm = new Decimal(0);
   for (let i = 0; i < points.length - 1; i += 1) {
@@ -466,8 +576,9 @@ function createRouteSegment(params: {
     params.toEl
   );
 
-  // Si en modo suelo/roza perimetral no quedó otra alternativa que pasar sobre el dintel de una puerta
+  // Evitar doble conteo de dintel si ya lo computó computeDetourAndVertical en la misma pared
   if (
+    detourCount === 0 &&
     perimeterCandidate &&
     !perimeterCandidate.avoidsFloorVoid &&
     perimeterCandidate.crossedOpeningTopCm
@@ -496,6 +607,7 @@ function createRouteSegment(params: {
     fromZCm: params.fromZCm,
     toZCm: params.toZCm,
     routeZCm: params.routeZCm,
+    ceilingLegStartIndex,
     horizontalMeters: horizontalMeters.toNumber(),
     verticalMeters: verticalMeters.toNumber(),
     netMeters: netMeters.toNumber(),
@@ -538,13 +650,18 @@ export function computeFloorplanRouting(
   const roomById = new Map(rooms.map((r) => [r.id, r]));
   const fallbackAnchor = getFloorAnchorFallback(rooms, openings);
 
-  const getRouteElevationCm = (roomId?: string): number => {
-    if (routingMode === 'floor') return 0;
+  const getRouteElevationCm = (roomId?: string, kind?: RouteLineKind): number => {
+    const room = roomId ? roomById.get(roomId) : undefined;
+    const roomCeilingCm = room?.ceilingHeightCm ?? floor.defaultCeilingHeightCm;
+    if (routingMode === 'floor') {
+      // En modo Sin falso techo (Rozas), el circuito de alumbrado C1 discurre por la franja alta
+      // reglamentaria de la pared (20-30 cm bajo techo, por encima de dinteles de puertas).
+      return kind === 'elec_c1_lighting' ? getUpperWallBandCm(roomCeilingCm) : 0;
+    }
     if (floor.falseCeilingHeightCm && floor.falseCeilingHeightCm > 0) {
       return floor.falseCeilingHeightCm;
     }
-    const room = roomId ? roomById.get(roomId) : undefined;
-    return room?.ceilingHeightCm ?? floor.defaultCeilingHeightCm;
+    return roomCeilingCm;
   };
 
   const segments: ComputedRouteSegment[] = [];
@@ -570,7 +687,8 @@ export function computeFloorplanRouting(
       groupKey === '__unassigned__' ? !jb.roomId : jb.roomId === groupKey
     );
 
-    const routeZCm = getRouteElevationCm(room?.id);
+    const routeZCmC1 = getRouteElevationCm(room?.id, 'elec_c1_lighting');
+    const routeZCmC2 = getRouteElevationCm(room?.id, 'elec_c2_sockets');
     let hubPos: Point2D;
     let hubZCm: number;
     let hubEl: MepElement2D | undefined;
@@ -613,7 +731,7 @@ export function computeFloorplanRouting(
               toPos: { x: toEl.x, y: toEl.y },
               fromZCm: fromEl.heightFromFloorCm,
               toZCm: toEl.heightFromFloorCm,
-              routeZCm,
+              routeZCm: routeZCmC1,
               routingMode,
               contingencyPercent: safeContingency,
               parallelOffsetCm: -3,
@@ -640,7 +758,7 @@ export function computeFloorplanRouting(
               toPos: { x: toEl.x, y: toEl.y },
               fromZCm: fromEl.heightFromFloorCm,
               toZCm: toEl.heightFromFloorCm,
-              routeZCm,
+              routeZCm: routeZCmC2,
               routingMode,
               contingencyPercent: safeContingency,
               parallelOffsetCm: 3,
@@ -668,7 +786,7 @@ export function computeFloorplanRouting(
           toPos: hubPos,
           fromZCm: cgmpZCm,
           toZCm: hubZCm,
-          routeZCm,
+          routeZCm: routeZCmC1,
           routingMode,
           contingencyPercent: safeContingency,
           parallelOffsetCm: -4,
@@ -692,7 +810,7 @@ export function computeFloorplanRouting(
           toPos: hubPos,
           fromZCm: cgmpZCm,
           toZCm: hubZCm,
-          routeZCm,
+          routeZCm: routeZCmC2,
           routingMode,
           contingencyPercent: safeContingency,
           parallelOffsetCm: 4,
@@ -717,7 +835,7 @@ export function computeFloorplanRouting(
           toPos: { x: target.x, y: target.y },
           fromZCm: hubZCm,
           toZCm: target.heightFromFloorCm,
-          routeZCm: getRouteElevationCm(target.roomId),
+          routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
           routingMode,
           contingencyPercent: safeContingency,
           parallelOffsetCm: -3,
@@ -741,7 +859,7 @@ export function computeFloorplanRouting(
           toPos: { x: target.x, y: target.y },
           fromZCm: hubZCm,
           toZCm: target.heightFromFloorCm,
-          routeZCm: getRouteElevationCm(target.roomId),
+          routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
           routingMode,
           contingencyPercent: safeContingency,
           parallelOffsetCm: 3,

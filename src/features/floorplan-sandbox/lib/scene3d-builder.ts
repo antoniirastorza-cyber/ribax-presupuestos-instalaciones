@@ -454,13 +454,16 @@ export function build3DSceneData(
     const baseRunY = cmToMeters(
       seg.routeZCm ?? (routingMode === 'floor' ? 0 : floor.defaultCeilingHeightCm)
     );
+    const isUpperWallBandFloor = routingMode === 'floor' && baseRunY >= 2.0;
     const stagger = ROUTE_Y_STAGGER_M[seg.kind];
-    const runY = Number(
-      Math.max(
-        0.02,
-        routingMode === 'floor' ? baseRunY + stagger : baseRunY - stagger
-      ).toFixed(4)
-    );
+    const runY = isUpperWallBandFloor
+      ? Number(Math.min(maxCeilingM - 0.08, baseRunY).toFixed(4))
+      : Number(
+          Math.max(
+            0.02,
+            routingMode === 'floor' ? baseRunY + stagger : baseRunY - stagger
+          ).toFixed(4)
+        );
 
     const pts3D: Point3D[] = [];
     const first = seg.points[0];
@@ -472,16 +475,35 @@ export function build3DSceneData(
       pts3D.push({ x: firstXM, y: runY, z: firstZM });
     }
 
-    for (let i = 1; i < seg.points.length; i += 1) {
-      const p = seg.points[i];
-      pts3D.push({ x: cmToMeters(p.x), y: runY, z: cmToMeters(p.y) });
-    }
+    if (
+      seg.ceilingLegStartIndex !== undefined &&
+      seg.ceilingLegStartIndex >= 0 &&
+      seg.ceilingLegStartIndex < seg.points.length - 1
+    ) {
+      for (let i = 1; i <= seg.ceilingLegStartIndex; i += 1) {
+        const p = seg.points[i];
+        pts3D.push({ x: cmToMeters(p.x), y: runY, z: cmToMeters(p.y) });
+      }
+      const pivotPt = seg.points[seg.ceilingLegStartIndex];
+      if (Math.abs(toY - runY) > 0.005) {
+        pts3D.push({ x: cmToMeters(pivotPt.x), y: toY, z: cmToMeters(pivotPt.y) });
+      }
+      for (let i = seg.ceilingLegStartIndex + 1; i < seg.points.length; i += 1) {
+        const p = seg.points[i];
+        pts3D.push({ x: cmToMeters(p.x), y: toY, z: cmToMeters(p.y) });
+      }
+    } else {
+      for (let i = 1; i < seg.points.length; i += 1) {
+        const p = seg.points[i];
+        pts3D.push({ x: cmToMeters(p.x), y: runY, z: cmToMeters(p.y) });
+      }
 
-    const last = seg.points[seg.points.length - 1];
-    const lastXM = cmToMeters(last.x);
-    const lastZM = cmToMeters(last.y);
-    if (Math.abs(runY - toY) > 0.005) {
-      pts3D.push({ x: lastXM, y: toY, z: lastZM });
+      const last = seg.points[seg.points.length - 1];
+      const lastXM = cmToMeters(last.x);
+      const lastZM = cmToMeters(last.y);
+      if (Math.abs(runY - toY) > 0.005) {
+        pts3D.push({ x: lastXM, y: toY, z: lastZM });
+      }
     }
 
     pipes3D.push({

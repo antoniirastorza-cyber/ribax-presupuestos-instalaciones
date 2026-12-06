@@ -12,7 +12,7 @@ import {
 import { createEmptyFloorplanProject } from '../src/features/floorplan-sandbox/lib/importers';
 import { MEP_CATALOG_BY_TYPE, OPENING_PRESETS } from '../src/features/floorplan-sandbox/lib/mep-catalog';
 import { validateFloorplanNormative } from '../src/features/floorplan-sandbox/lib/normative-rules';
-import { computeFloorplanRouting } from '../src/features/floorplan-sandbox/lib/routing-engine';
+import { computeFloorplanRouting, getUpperWallBandCm } from '../src/features/floorplan-sandbox/lib/routing-engine';
 import { build3DSceneData } from '../src/features/floorplan-sandbox/lib/scene3d-builder';
 import type {
   FloorLevel,
@@ -352,5 +352,387 @@ describe('Floorplan Sandbox FIX 2.3.2', () => {
     expect(dmxLine?.netQuantity).toBe(1);
     expect(dmxLine?.spec).toContain('Interruptor');
     expect(dmxLine?.spec).toContain('Conmutador');
+  });
+
+  it('routes C1 lighting along upper wall band (235 cm) over door lintels in floor mode (Sin falso techo) instead of looping around the whole room', () => {
+    const salon: Room2D = {
+      id: 'room-salon-c1',
+      floorId: 'floor-1',
+      name: 'Salón',
+      roomType: 'salon',
+      polygon: createRectanglePolygon(500, 400, { x: 0, y: 0 }),
+      ceilingHeightCm: 260,
+      wallThicknessCm: 12,
+      color: '#e2e8f0',
+    };
+
+    const door: Opening2D = {
+      id: 'door-w0',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      kind: 'door',
+      wallIndex: 0,
+      distanceFromCornerCm: 200,
+      x: 200,
+      y: 0,
+      widthCm: 82,
+      heightCm: 203,
+      sillHeightCm: 0,
+      doorSwing: 'inward-left',
+    };
+
+    const jbox: MepElement2D = {
+      id: 'jb-c1',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 60,
+      type: 'junction_box',
+      trade: 'electricidad',
+      mount: 'wall',
+      label: 'Caja registro',
+      x: 60,
+      y: 0,
+      heightFromFloorCm: 235,
+    };
+
+    const cgmp: MepElement2D = {
+      id: 'cgmp-c1',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 30,
+      type: 'cgmp',
+      trade: 'electricidad',
+      mount: 'wall',
+      label: 'CGMP',
+      x: 30,
+      y: 0,
+      heightFromFloorCm: 160,
+    };
+
+    // Interruptor al otro lado de la puerta en la misma pared 0
+    const dmx: MepElement2D = {
+      id: 'dmx-c1',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 340,
+      type: 'double_mixed',
+      trade: 'electricidad',
+      mount: 'wall',
+      label: 'Doble Mixto',
+      x: 340,
+      y: 0,
+      heightFromFloorCm: 110,
+      rocker1Type: 'interruptor',
+      rocker2Type: 'conmutador',
+    };
+
+    // Punto de luz interior en techo (forjado 260 cm)
+    const ceilingLight: MepElement2D = {
+      id: 'light-ceiling',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      type: 'light_point',
+      trade: 'electricidad',
+      mount: 'ceiling',
+      label: 'Punto de luz centro',
+      x: 250,
+      y: 200,
+      heightFromFloorCm: 260,
+    };
+
+    const floorMode = makeFloor('floor');
+    const ceilingMode = makeFloor('ceiling');
+    const mep = [cgmp, jbox, dmx, ceilingLight];
+
+    const floorRouting = computeFloorplanRouting(floorMode, [salon], [door], mep, 12);
+    const ceilRouting = computeFloorplanRouting(ceilingMode, [salon], [door], mep, 12);
+
+    const dmxSeg = floorRouting.segments.find((s) => s.id === 'elec-c1-dmx-c1')!;
+    expect(dmxSeg).toBeDefined();
+    expect(dmxSeg.routeZCm).toBe(getUpperWallBandCm(260));
+    expect(dmxSeg.routeZCm).toBe(235);
+    // Horizontal directo por pared 0 = 2.80 m (no rodea los 15.20 m del resto de la sala) + bajada 1.25 m = 4.05 m
+    expect(dmxSeg.horizontalMeters).toBe(2.8);
+    expect(dmxSeg.netMeters).toBe(4.05);
+
+    // En total C1 en rozas sin falso techo debe mantenerse muy cercano al modo falso techo (sin saltos x5)
+    expect(floorRouting.takeoff.totals.elecC1NetM).toBeLessThan(12);
+    expect(
+      Math.abs(floorRouting.takeoff.totals.elecC1NetM - ceilRouting.takeoff.totals.elecC1NetM)
+    ).toBeLessThan(2);
+
+    // Verificación 3D: tramos horizontales de C1 discurren a cota ~2.35 m (encima del dintel 2.03 m)
+    const floorScene = build3DSceneData(
+      { floor: floorMode, rooms: [salon], openings: [door], mepElements: mep },
+      floorRouting,
+      [],
+      ALL_LAYERS_VISIBLE,
+    );
+    const dmxPipe3D = floorScene.pipes3D.find((p) => p.id === 'elec-c1-dmx-c1')!;
+    expect(dmxPipe3D.points[0].y).toBe(2.35);
+    expect(dmxPipe3D.points[1].y).toBeGreaterThan(2.1);
+    expect(dmxPipe3D.points[1].y).toBeLessThan(2.55);
+    expect(dmxPipe3D.points[dmxPipe3D.points.length - 1].y).toBe(1.1);
+
+    // Luminaria interior en techo: recorre franja alta por pared (~2.35 m), sube al techo (2.60 m) y llega al centro
+    const lightPipe3D = floorScene.pipes3D.find((p) => p.id === 'elec-c1-light-ceiling')!;
+    expect(lightPipe3D.points[0].y).toBe(2.35);
+    expect(lightPipe3D.points[lightPipe3D.points.length - 1].y).toBe(2.6);
+  });
+
+  it('in C2 floor mode, picks shorter total work path over lintel instead of absurd perimeter loop when perimeter detour exceeds lintel jump', () => {
+    const salon: Room2D = {
+      id: 'room-salon-c2',
+      floorId: 'floor-1',
+      name: 'Salón',
+      roomType: 'salon',
+      polygon: createRectanglePolygon(600, 500, { x: 0, y: 0 }),
+      ceilingHeightCm: 260,
+      wallThicknessCm: 12,
+      color: '#e2e8f0',
+    };
+
+    const door: Opening2D = {
+      id: 'door-c2',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      kind: 'door',
+      wallIndex: 0,
+      distanceFromCornerCm: 200,
+      x: 200,
+      y: 0,
+      widthCm: 82,
+      heightCm: 203,
+      sillHeightCm: 0,
+    };
+
+    const cgmp: MepElement2D = {
+      id: 'cgmp-c2',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 40,
+      type: 'cgmp',
+      trade: 'electricidad',
+      mount: 'wall',
+      x: 40,
+      y: 0,
+      heightFromFloorCm: 160,
+    };
+
+    const jbox: MepElement2D = {
+      id: 'jb-c2',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 80,
+      type: 'junction_box',
+      trade: 'electricidad',
+      mount: 'wall',
+      x: 80,
+      y: 0,
+      heightFromFloorCm: 230,
+    };
+
+    const socketOtherSide: MepElement2D = {
+      id: 'sock-c2-other',
+      floorId: 'floor-1',
+      roomId: salon.id,
+      wallIndex: 0,
+      distanceFromCornerCm: 320,
+      type: 'socket_2',
+      trade: 'electricidad',
+      mount: 'wall',
+      x: 320,
+      y: 0,
+      heightFromFloorCm: 30,
+    };
+
+    const floorRouting = computeFloorplanRouting(
+      makeFloor('floor'),
+      [salon],
+      [door],
+      [cgmp, jbox, socketOtherSide],
+      12,
+    );
+
+    const sockSeg = floorRouting.segments.find((s) => s.id === 'elec-c2-sock-c2-other')!;
+    // Directo sobre dintel: 2.40 m horizontal (en lugar de rodear 19.60 m de las otras 3 paredes)
+    expect(sockSeg.horizontalMeters).toBe(2.4);
+    expect(sockSeg.detourCount).toBe(1);
+    // Vertical = 2.30 (bajada caja->suelo) + 0.30 (subida suelo->toma) + 4.26 (rodeo dintel 213*2) = 6.86 m; Total = 9.26 m
+    expect(sockSeg.netMeters).toBe(9.26);
+  });
+
+  it('keeps C1 realistic in multi-room QA layout (29.2 m2) between Sin falso techo and Con falso techo without looping 35 m', () => {
+    const salon: Room2D = {
+      id: 'qa-salon',
+      floorId: 'floor-1',
+      name: 'Salón',
+      roomType: 'salon',
+      polygon: createRectanglePolygon(350, 420, { x: 0, y: 0 }),
+      ceilingHeightCm: 260,
+      wallThicknessCm: 12,
+      color: '#e2e8f0',
+    };
+    const bano: Room2D = {
+      id: 'qa-bano',
+      floorId: 'floor-1',
+      name: 'Baño',
+      roomType: 'bano',
+      polygon: createRectanglePolygon(250, 220, { x: 350, y: 0 }),
+      ceilingHeightCm: 260,
+      wallThicknessCm: 12,
+      color: '#dbeafe',
+    };
+    const cocina: Room2D = {
+      id: 'qa-cocina',
+      floorId: 'floor-1',
+      name: 'Cocina',
+      roomType: 'cocina',
+      polygon: createRectanglePolygon(300, 300, { x: 350, y: 220 }),
+      ceilingHeightCm: 260,
+      wallThicknessCm: 12,
+      color: '#fef3c7',
+    };
+
+    const openings: Opening2D[] = [
+      {
+        id: 'qa-door',
+        floorId: 'floor-1',
+        kind: 'door',
+        roomId: salon.id,
+        wallIndex: 3,
+        distanceFromCornerCm: 210,
+        x: 0,
+        y: 210,
+        widthCm: 82,
+        heightCm: 203,
+        sillHeightCm: 0,
+        doorSwing: 'outward-right',
+      },
+      {
+        id: 'qa-passage',
+        floorId: 'floor-1',
+        kind: 'passage',
+        roomId: bano.id,
+        wallIndex: 2,
+        distanceFromCornerCm: 125,
+        x: 475,
+        y: 220,
+        widthCm: 90,
+        heightCm: 210,
+        sillHeightCm: 0,
+      },
+    ];
+
+    const mep: MepElement2D[] = [
+      {
+        id: 'qa-cgmp',
+        floorId: 'floor-1',
+        roomId: salon.id,
+        wallIndex: 3,
+        distanceFromCornerCm: 80,
+        type: 'cgmp',
+        trade: 'electricidad',
+        mount: 'wall',
+        x: 0,
+        y: 340,
+        heightFromFloorCm: 160,
+      },
+      {
+        id: 'qa-dmx',
+        floorId: 'floor-1',
+        roomId: salon.id,
+        wallIndex: 3,
+        distanceFromCornerCm: 320,
+        type: 'double_mixed',
+        trade: 'electricidad',
+        mount: 'wall',
+        x: 0,
+        y: 100,
+        heightFromFloorCm: 110,
+        rocker1Type: 'interruptor',
+        rocker2Type: 'conmutador',
+      },
+      {
+        id: 'qa-sock-bano',
+        floorId: 'floor-1',
+        roomId: bano.id,
+        wallIndex: 3,
+        distanceFromCornerCm: 110,
+        type: 'socket_1',
+        trade: 'electricidad',
+        mount: 'wall',
+        x: 350,
+        y: 110,
+        heightFromFloorCm: 30,
+      },
+      {
+        id: 'qa-boiler',
+        floorId: 'floor-1',
+        roomId: cocina.id,
+        wallIndex: 0,
+        distanceFromCornerCm: 60,
+        type: 'boiler_heater',
+        trade: 'fontaneria',
+        mount: 'wall',
+        x: 410,
+        y: 220,
+        heightFromFloorCm: 150,
+      },
+      {
+        id: 'qa-af-acs',
+        floorId: 'floor-1',
+        roomId: cocina.id,
+        wallIndex: 1,
+        distanceFromCornerCm: 120,
+        type: 'water_af_acs',
+        trade: 'fontaneria',
+        mount: 'wall',
+        x: 650,
+        y: 340,
+        heightFromFloorCm: 60,
+      },
+      {
+        id: 'qa-af-only',
+        floorId: 'floor-1',
+        roomId: cocina.id,
+        wallIndex: 1,
+        distanceFromCornerCm: 200,
+        type: 'water_af_only',
+        trade: 'fontaneria',
+        mount: 'wall',
+        x: 650,
+        y: 420,
+        heightFromFloorCm: 60,
+      },
+    ];
+
+    const floorRouting = computeFloorplanRouting(
+      makeFloor('floor'),
+      [salon, bano, cocina],
+      openings,
+      mep,
+      12,
+    );
+    const ceilRouting = computeFloorplanRouting(
+      makeFloor('ceiling'),
+      [salon, bano, cocina],
+      openings,
+      mep,
+      12,
+    );
+
+    // En modo rozas (franja alta 235 cm) C1 cruza sobre el dintel de la puerta (203 cm) sin rodear la sala:
+    // Troncal (0.79m + 0.75m = 1.54m) + Derivación DMX (1.61m + 1.25m = 2.86m) = 4.40m netos / 4.93m (+12%)
+    expect(floorRouting.takeoff.totals.elecC1NetM).toBe(4.4);
+    expect(floorRouting.takeoff.totals.elecC1GrossM).toBe(4.93);
+    // En falso techo (260 cm): Troncal (0.79m + 1.25m = 2.04m) + DMX (1.61m + 1.75m = 3.36m) = 5.40m / 6.05m (+12%)
+    expect(ceilRouting.takeoff.totals.elecC1NetM).toBe(5.4);
+    expect(ceilRouting.takeoff.totals.elecC1GrossM).toBe(6.05);
   });
 });
