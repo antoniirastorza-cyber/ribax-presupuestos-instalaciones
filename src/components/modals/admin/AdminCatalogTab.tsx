@@ -426,7 +426,7 @@ export function AdminCatalogTab({
         </div>
 
         {/* Tabla Comparativa Multiproveedor */}
-        <div className="overflow-auto rounded-xl border border-border max-h-[58vh] min-h-[380px]">
+        <div className="overflow-auto rounded-xl border border-border max-h-[44vh] min-h-[200px]">
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 z-10 bg-muted border-b border-border shadow-2xs">
               <tr className="text-[10px] uppercase tracking-wider text-muted-foreground">

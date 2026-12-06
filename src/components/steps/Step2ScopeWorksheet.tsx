@@ -1004,7 +1004,7 @@ export function Step2ScopeWorksheet({
 
                         {/* Dropdown de Kits */}
                         <div
-                          className={`absolute right-0 top-full mt-1 w-64 p-2 bg-popover text-popover-foreground border border-border rounded-xl shadow-lg z-20 animate-in fade-in-50 ${
+                          className={`absolute left-0 md:left-auto md:right-0 top-full mt-1 w-64 p-2 bg-popover text-popover-foreground border border-border rounded-xl shadow-lg z-20 animate-in fade-in-50 ${
                             openKitMenuChapterId === chapter.id
                               ? 'block'
                               : 'hidden group-hover:block'
