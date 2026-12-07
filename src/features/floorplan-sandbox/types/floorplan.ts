@@ -34,6 +34,8 @@ export interface Room2D {
   polygon: Point2D[];
   ceilingHeightCm: number;
   wallThicknessCm: number;
+  hasFalseCeiling?: boolean;
+  falseCeilingHeightCm?: number;
   color: string;
 }
 
@@ -93,6 +95,7 @@ export type MepElementType =
   | 'wc_drain'
   | 'bidet_drain'
   | 'siphon_box'
+  | 'main_drain_downspout'
   | 'shutoff_valve'
   | 'boiler_heater'
   | 'manifold'
@@ -267,6 +270,8 @@ export interface ComputedRouteSegment {
   toZCm?: number;
   routeZCm?: number;
   ceilingLegStartIndex?: number;
+  isUpperWallBand?: boolean;
+  roomHasFalseCeiling?: boolean;
   diameterMm?: DrainDiameterMm;
   horizontalMeters: number;
   verticalMeters: number;

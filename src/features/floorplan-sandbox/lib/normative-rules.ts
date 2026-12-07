@@ -10,7 +10,7 @@ import type {
   WetZoneVolumeBounds,
 } from '../types/floorplan';
 import { distanceBetween, roundCm } from './geometry';
-import { MEP_CATALOG_BY_TYPE, isDrainElementType } from './mep-catalog';
+import { MEP_CATALOG_BY_TYPE, isDownspoutMepElement, isDrainElementType } from './mep-catalog';
 
 const FORBIDDEN_IN_V1_V2_TYPES: ReadonlySet<MepElementType> = new Set([
   'cgmp',
@@ -312,7 +312,9 @@ export function validateFloorplanNormative(
 
   // 6. Evacuación CTE DB-HS 5 sin bajante general colocada
   const hasDrains = mepElements.some((el) => isDrainElementType(el.type));
-  const hasDownspout = openings.some((op) => op.kind === 'downspout');
+  const hasDownspout =
+    openings.some((op) => op.kind === 'downspout') ||
+    mepElements.some((el) => isDownspoutMepElement(el));
   if (hasDrains && !hasDownspout) {
     alerts.push({
       id: `missing-downspout-${floor.id}`,
@@ -322,7 +324,7 @@ export function validateFloorplanNormative(
       description:
         'Se ha calculado una bajante provisional en el núcleo húmedo (inodoro / tabique baño-cocina). Coloca una Bajante (Ø110) para fijar el recorrido real.',
       suggestedFix:
-        'Añade una Bajante desde el bloque Huecos en la esquina o patinillo del baño.',
+        'Añade "Bajante / Salida Desagüe Principal (Ø110)" desde la pestaña Font. (o Bajante desde Huecos).',
     });
   }
 

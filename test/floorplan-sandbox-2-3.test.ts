@@ -226,9 +226,10 @@ describe('Fase 2.3 — Constructor Puro de Escena 3D Rayos X (scene3d-builder.ts
       allLayers
     );
     const derivFloor = floorScene.pipes3D.find((p) => p.id === 'elec-c2-sock-1')!;
-    // Empieza en caja (y=2.3m), baja a suelo (~0.06m), recorre horizontal, sube a enchufe (y=0.3m)
+    // Empieza en caja (y=2.3m), recorre horizontal por franja alta sobre dinteles (2.15..2.35m < falso techo 2.54m) y baja en vertical a enchufe (y=0.3m)
     expect(derivFloor.points[0].y).toBe(2.3);
-    expect(derivFloor.points[1].y).toBeLessThan(0.15);
+    expect(derivFloor.points[1].y).toBeGreaterThanOrEqual(2.15);
+    expect(derivFloor.points[1].y).toBeLessThanOrEqual(2.35);
     expect(derivFloor.points[derivFloor.points.length - 1].y).toBe(0.3);
   });
 

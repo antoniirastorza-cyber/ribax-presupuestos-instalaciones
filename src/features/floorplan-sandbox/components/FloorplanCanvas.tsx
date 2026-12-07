@@ -36,6 +36,7 @@ import type {
   Room2D,
   RoomType,
   RouteLineKind,
+  RoutingMode,
   SnapMode,
   WetZoneVolumeBounds,
 } from '../types/floorplan';
@@ -60,6 +61,7 @@ import {
   TRADE_META,
   resolveElementDrainDiameterMm,
   resolveElementDrainMount,
+  resolveRoomHasFalseCeiling,
 } from '../lib/mep-catalog';
 
 interface FloorplanCanvasProps {
@@ -75,6 +77,7 @@ interface FloorplanCanvasProps {
   toolMode: EditorToolMode;
   snapCm: SnapMode;
   layers: LayerVisibility;
+  floorRoutingMode?: RoutingMode;
   onSelect: (sel: EditorSelection) => void;
   onChangeToolMode: (mode: EditorToolMode) => void;
   onChangeSnap: (snap: SnapMode) => void;
@@ -151,6 +154,7 @@ export function FloorplanCanvas({
   toolMode,
   snapCm,
   layers,
+  floorRoutingMode = 'floor',
   onSelect,
   onChangeToolMode,
   onChangeSnap,
@@ -830,6 +834,9 @@ export function FloorplanCanvas({
           const centroid = getPolygonCentroid(shiftedPoly);
           const areaM2 = calculatePolygonAreaM2(room.polygon);
           const segments = getWallSegments(shiftedPoly);
+          const roomHasFT = resolveRoomHasFalseCeiling(room, {
+            routingMode: floorRoutingMode,
+          });
 
           return (
             <g key={room.id}>
@@ -865,6 +872,7 @@ export function FloorplanCanvas({
                   style={{ fontSize: '16px' }}
                 >
                   {room.name}
+                  {roomHasFT ? ' · FT' : ''}
                 </text>
                 <text
                   x={centroid.x}
@@ -1456,6 +1464,27 @@ export function FloorplanCanvas({
                     strokeWidth={1.8}
                   />
                 </g>
+              ) : el.type === 'main_drain_downspout' ? (
+                <g>
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={16}
+                    fill="#0e7490"
+                    fillOpacity={0.18}
+                    stroke="#0e7490"
+                    strokeWidth={1.6}
+                    strokeDasharray="3 2"
+                  />
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={12}
+                    fill="#0e7490"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                </g>
               ) : el.type === 'drain_pvc' ? (
                 resolveElementDrainMount(el) === 'floor' ? (
                   <g>
@@ -1521,16 +1550,26 @@ export function FloorplanCanvas({
               >
                 {meta?.shortCode ?? 'MEP'}
               </text>
-              {(el.type === 'wc_drain' || el.type === 'drain_pvc') && (
+              {(el.type === 'wc_drain' ||
+                el.type === 'drain_pvc' ||
+                el.type === 'main_drain_downspout') && (
                 <text
                   x={0}
-                  y={el.type === 'wc_drain' ? 11 : 19}
+                  y={el.type === 'wc_drain' ? 11 : 20}
                   textAnchor="middle"
-                  fill={el.type === 'wc_drain' ? '#e9d5ff' : '#6d28d9'}
+                  fill={
+                    el.type === 'wc_drain'
+                      ? '#e9d5ff'
+                      : el.type === 'main_drain_downspout'
+                        ? '#0e7490'
+                        : '#6d28d9'
+                  }
                   className="font-mono font-bold pointer-events-none"
                   style={{ fontSize: '7px' }}
                 >
-                  Ø{resolveElementDrainDiameterMm(el, rooms.find((rm) => rm.id === el.roomId)?.roomType)}
+                  {el.type === 'main_drain_downspout'
+                    ? 'Ø110'
+                    : `Ø${resolveElementDrainDiameterMm(el, rooms.find((rm) => rm.id === el.roomId)?.roomType)}`}
                 </text>
               )}
 

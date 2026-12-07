@@ -22,6 +22,8 @@ import {
   MEP_CATALOG_BY_TYPE,
   TRADE_META,
   resolveElementDrainMount,
+  resolveRoomFalseCeilingHeightCm,
+  resolveRoomHasFalseCeiling,
 } from './mep-catalog';
 import { computeWetZoneVolumes } from './normative-rules';
 import type { RoutingEngineResult } from './routing-engine';
@@ -38,6 +40,8 @@ export interface FloorPlate3D {
   color: string;
   polygonXZ: Point2D[];
   ceilingHeightM: number;
+  hasFalseCeiling: boolean;
+  falseCeilingHeightM?: number;
 }
 
 export interface WallBox3D {
@@ -77,6 +81,7 @@ export interface MepItem3D {
   label: string;
   position: Point3D;
   size: { w: number; h: number; d: number };
+  shape?: 'box' | 'cylinder';
   color: string;
   ip44: boolean;
   alertSeverity?: 'critical' | 'warning';
@@ -161,6 +166,7 @@ function getMepBoxSizeM(el: MepElement2D): { w: number; h: number; d: number } {
   if (el.type === 'wc_drain') return { w: 0.38, h: 0.42, d: 0.62 };
   if (el.type === 'bidet_drain') return { w: 0.36, h: 0.38, d: 0.52 };
   if (el.type === 'siphon_box') return { w: 0.14, h: 0.04, d: 0.14 };
+  if (el.type === 'main_drain_downspout') return { w: 0.12, h: 2.6, d: 0.12 };
   if (el.type === 'drain_pvc' && resolveElementDrainMount(el) === 'floor') {
     return { w: 0.14, h: 0.04, d: 0.14 };
   }
@@ -238,12 +244,19 @@ export function build3DSceneData(
       return { x: xm, y: zm };
     });
 
+    const roomHasFT = resolveRoomHasFalseCeiling(room, floor);
+    const roomFalseCeilingHeightM = roomHasFT
+      ? cmToMeters(resolveRoomFalseCeilingHeightCm(room, floor))
+      : undefined;
+
     floors.push({
       roomId: room.id,
       name: room.name,
       color: room.color,
       polygonXZ,
       ceilingHeightM: ceilingM,
+      hasFalseCeiling: roomHasFT,
+      falseCeilingHeightM: roomFalseCeilingHeightM,
     });
 
     const segments = getWallSegments(room.polygon);
@@ -438,21 +451,33 @@ export function build3DSceneData(
 
   // Elementos MEP a su cota exacta heightFromFloorCm
   const mepItems: MepItem3D[] = [];
+  const roomMapForMep = new Map(rooms.map((r) => [r.id, r]));
   for (const el of mepElements) {
     if (!layerVisibility[el.trade]) continue;
     const xM = cmToMeters(el.x);
     const zM = cmToMeters(el.y);
     trackXZ(xM, zM);
-    const size = getMepBoxSizeM(el);
+    const elRoom = el.roomId ? roomMapForMep.get(el.roomId) : undefined;
+    const size =
+      el.type === 'main_drain_downspout'
+        ? {
+            w: 0.12,
+            h: cmToMeters(elRoom?.ceilingHeightCm ?? floor.defaultCeilingHeightCm),
+            d: 0.12,
+          }
+        : getMepBoxSizeM(el);
     const isFloorStanding =
       el.type === 'bathtub_shower' ||
       el.type === 'wc_drain' ||
       el.type === 'bidet_drain' ||
       el.type === 'siphon_box' ||
       (el.type === 'drain_pvc' && resolveElementDrainMount(el) === 'floor');
-    const yCenterM = isFloorStanding
-      ? cmToMeters(el.heightFromFloorCm) + size.h / 2
-      : cmToMeters(el.heightFromFloorCm);
+    const yCenterM =
+      el.type === 'main_drain_downspout'
+        ? size.h / 2
+        : isFloorStanding
+          ? cmToMeters(el.heightFromFloorCm) + size.h / 2
+          : cmToMeters(el.heightFromFloorCm);
 
     const catalog = MEP_CATALOG_BY_TYPE[el.type];
     mepItems.push({
@@ -463,7 +488,9 @@ export function build3DSceneData(
       label: el.label?.trim() || catalog?.label || el.type,
       position: { x: xM, y: yCenterM, z: zM },
       size,
-      color: TRADE_META[el.trade].color,
+      shape: el.type === 'main_drain_downspout' ? 'cylinder' : 'box',
+      color:
+        el.type === 'main_drain_downspout' ? '#0e7490' : TRADE_META[el.trade].color,
       ip44: Boolean(el.ip44),
       alertSeverity: alertByElementId.get(el.id),
     });
@@ -478,10 +505,12 @@ export function build3DSceneData(
       (seg.trade === 'climatizacion' && layerVisibility.routingClima);
     if (!visible || seg.points.length === 0) continue;
 
+    const segHasFalseCeiling = seg.roomHasFalseCeiling ?? (routingMode === 'ceiling');
     const baseRunY = cmToMeters(
-      seg.routeZCm ?? (routingMode === 'floor' ? 0 : floor.defaultCeilingHeightCm)
+      seg.routeZCm ?? (segHasFalseCeiling ? floor.defaultCeilingHeightCm : 0)
     );
-    const isUpperWallBandFloor = routingMode === 'floor' && baseRunY >= 2.0;
+    const isUpperWallBandFloor =
+      seg.isUpperWallBand ?? (!segHasFalseCeiling && baseRunY >= 2.0);
     const stagger = ROUTE_Y_STAGGER_M[seg.kind];
     const runY =
       seg.kind === 'drain_pvc'
@@ -491,7 +520,7 @@ export function build3DSceneData(
           : Number(
               Math.max(
                 0.02,
-                routingMode === 'floor' ? baseRunY + stagger : baseRunY - stagger
+                segHasFalseCeiling ? baseRunY - stagger : baseRunY + stagger
               ).toFixed(4)
             );
     const fromY =

@@ -619,6 +619,7 @@ export default function FloorplanSandboxApp() {
               toolMode={toolMode}
               snapCm={snapCm}
               layers={layers}
+              floorRoutingMode={activeFloor.routingMode ?? 'floor'}
               onSelect={setSelection}
               onChangeToolMode={setToolMode}
               onChangeSnap={setSnapCm}

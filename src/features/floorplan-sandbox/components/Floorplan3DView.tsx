@@ -345,6 +345,32 @@ export default function Floorplan3DView({
       const mesh = new THREE.Mesh(geom, mat);
       mesh.position.y = 0.002;
       group.add(mesh);
+
+      if (fl.hasFalseCeiling && fl.falseCeilingHeightM) {
+        const fcMat = new THREE.MeshStandardMaterial({
+          color: '#93c5fd',
+          transparent: true,
+          opacity: 0.14,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          roughness: 0.6,
+        });
+        const fcMesh = new THREE.Mesh(geom, fcMat);
+        fcMesh.position.y = fl.falseCeilingHeightM;
+        group.add(fcMesh);
+
+        const fcEdges = new THREE.EdgesGeometry(geom);
+        const fcWire = new THREE.LineSegments(
+          fcEdges,
+          new THREE.LineBasicMaterial({
+            color: '#3b82f6',
+            transparent: true,
+            opacity: 0.35,
+          })
+        );
+        fcWire.position.y = fl.falseCeilingHeightM;
+        group.add(fcWire);
+      }
     }
 
     // 2. Muros Rayos X
@@ -467,7 +493,10 @@ export default function Floorplan3DView({
     // 5. Elementos MEP a su altura real
     for (const item of sceneData.mepItems) {
       const isSelected = selection?.kind === 'mep' && selection.id === item.id;
-      const geom = new THREE.BoxGeometry(item.size.w, item.size.h, item.size.d);
+      const geom =
+        item.shape === 'cylinder'
+          ? new THREE.CylinderGeometry(item.size.w / 2, item.size.w / 2, item.size.h, 16)
+          : new THREE.BoxGeometry(item.size.w, item.size.h, item.size.d);
       const mat = new THREE.MeshStandardMaterial({
         color: item.color,
         emissive: isSelected ? item.color : '#000000',

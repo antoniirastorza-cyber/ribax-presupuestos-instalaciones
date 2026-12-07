@@ -253,9 +253,9 @@ describe('Fase 2.2 — Trazado Normativo 2D, ITC-BT-27 y Mediciones', () => {
         }
       }
 
-      // En modo por suelo (z=0):
-      // 1) Troncal = 3.00 + (1.60 + 2.30) = 6.90 m
-      // 2) Derivación = 4.00 + (2.30 + 0.30) = 6.60 m -> Total = 13.50 m
+      // En modo Sin falso techo (Rozas), C2 discurre por franja alta reglamentaria (230 cm sobre dinteles) con bajada vertical:
+      // 1) Troncal = 3.00 + |230 - 160| + |230 - 230| = 3.00 + 0.70 = 3.70 m
+      // 2) Derivación = 4.00 + |230 - 230| + |230 - 30| = 4.00 + 2.00 = 6.00 m -> Total = 9.70 m
       const floorModeRes = computeFloorplanRouting(
         { ...baseFloor, routingMode: 'floor' },
         [salonRoom],
@@ -263,7 +263,7 @@ describe('Fase 2.2 — Trazado Normativo 2D, ITC-BT-27 y Mediciones', () => {
         [cgmp, jbox, socket],
         12
       );
-      expect(floorModeRes.takeoff.totals.elecC2NetM).toBe(13.5);
+      expect(floorModeRes.takeoff.totals.elecC2NetM).toBe(9.7);
     });
   });
 

@@ -1,11 +1,13 @@
 import type {
   DrainDiameterMm,
   DrainMount,
+  FloorLevel,
   MepElement2D,
   MepElementType,
   MepMountTarget,
   MepTrade,
   OpeningKind,
+  Room2D,
   RoomType,
   SwitchRockerFunction,
 } from '../types/floorplan';
@@ -241,6 +243,19 @@ export const MEP_CATALOG: MepCatalogItem[] = [
     description: 'Colector sifónico de suelo que agrupa ducha/lavabo/bidé y sale en Ø50',
   },
   {
+    type: 'main_drain_downspout',
+    trade: 'fontaneria',
+    label: 'Bajante / Salida Desagüe Principal (Ø110)',
+    shortCode: 'BAJ',
+    mount: 'floor',
+    defaultHeightCm: 0,
+    defaultLengthCm: 20,
+    defaultWidthCm: 20,
+    defaultDrainMount: 'floor',
+    defaultDrainDiameterMm: 110,
+    description: 'Bajante general Ø110 mm / punto oficial de salida de evacuación de la vivienda',
+  },
+  {
     type: 'shutoff_valve',
     trade: 'fontaneria',
     label: 'Llave de Corte',
@@ -420,6 +435,38 @@ export function resolveElementDrainDiameterMm(
   roomType?: RoomType
 ): DrainDiameterMm {
   return el.drainDiameterMm ?? getDefaultDrainDiameterMm(el.type, roomType);
+}
+
+export function isDownspoutMepElement(el: Pick<MepElement2D, 'type'>): boolean {
+  return el.type === 'main_drain_downspout';
+}
+
+export function resolveRoomHasFalseCeiling(
+  room: Pick<Room2D, 'hasFalseCeiling'> | undefined,
+  floor: Pick<FloorLevel, 'routingMode'>
+): boolean {
+  if (room?.hasFalseCeiling !== undefined) return room.hasFalseCeiling;
+  return (floor.routingMode ?? 'floor') === 'ceiling';
+}
+
+export function resolveRoomFalseCeilingHeightCm(
+  room: Pick<Room2D, 'ceilingHeightCm' | 'hasFalseCeiling' | 'falseCeilingHeightCm'> | undefined,
+  floor: Pick<FloorLevel, 'defaultCeilingHeightCm' | 'falseCeilingHeightCm' | 'routingMode'>
+): number {
+  const roomCeiling = room?.ceilingHeightCm ?? floor.defaultCeilingHeightCm;
+  if (room?.hasFalseCeiling === true) {
+    if (room.falseCeilingHeightCm && room.falseCeilingHeightCm > 0) {
+      return Math.min(roomCeiling - 5, room.falseCeilingHeightCm);
+    }
+    if (floor.falseCeilingHeightCm && floor.falseCeilingHeightCm > 0) {
+      return Math.min(roomCeiling - 5, floor.falseCeilingHeightCm);
+    }
+    return Math.max(210, roomCeiling - 15);
+  }
+  if (floor.falseCeilingHeightCm && floor.falseCeilingHeightCm > 0) {
+    return floor.falseCeilingHeightCm;
+  }
+  return roomCeiling;
 }
 
 export const ROOM_TYPE_PRESETS: Record<

@@ -23,9 +23,12 @@ import {
 } from './geometry';
 import {
   SWITCH_ROCKER_LABELS,
+  isDownspoutMepElement,
   isDrainElementType,
   resolveElementDrainDiameterMm,
   resolveElementDrainMount,
+  resolveRoomFalseCeilingHeightCm,
+  resolveRoomHasFalseCeiling,
 } from './mep-catalog';
 import {
   buildWallGraph,
@@ -115,9 +118,16 @@ function getFloorAnchorFallback(rooms: Room2D[], openings: Opening2D[]): Point2D
 /**
  * Cota reglamentaria de franja alta en pared (REBT ITC-BT-19 / ITC-BT-21) en modo Sin falso techo:
  * 20–30 cm bajo techo, siempre por encima de los dinteles estándar de puertas (203 cm) y pasos (210 cm).
+ * Separa en cota 3D Alumbrado C1 (~235 cm) de Fuerza/Tomas C2 (~230 cm).
  */
-export function getUpperWallBandCm(ceilingHeightCm: number): number {
+export function getUpperWallBandCm(
+  ceilingHeightCm: number,
+  kind?: RouteLineKind
+): number {
   const safeCeiling = Math.max(220, ceilingHeightCm);
+  if (kind === 'elec_c2_sockets') {
+    return Math.min(safeCeiling - 15, Math.max(215, safeCeiling - 30));
+  }
   return Math.min(safeCeiling - 10, Math.max(220, safeCeiling - 25));
 }
 
@@ -325,9 +335,26 @@ export function buildPerimeterRoomPath(
       }
 
       const cornerPt = forward ? seg.end : seg.start;
-      pts.push(offsetOnSeg(cornerPt, currWall));
+      const nextWallIdx = forward ? (currWall + 1) % n : (currWall - 1 + n) % n;
+      const nextSeg = segments[nextWallIdx];
+      const dotNormals = nextSeg
+        ? seg.normalInward.x * nextSeg.normalInward.x +
+          seg.normalInward.y * nextSeg.normalInward.y
+        : 1;
+      if (insetCm !== 0 && nextSeg && Math.abs(dotNormals) < 0.2) {
+        pts.push({
+          x: roundCm(
+            cornerPt.x + (seg.normalInward.x + nextSeg.normalInward.x) * insetCm
+          ),
+          y: roundCm(
+            cornerPt.y + (seg.normalInward.y + nextSeg.normalInward.y) * insetCm
+          ),
+        });
+      } else {
+        pts.push(offsetOnSeg(cornerPt, currWall));
+      }
 
-      currWall = forward ? (currWall + 1) % n : (currWall - 1 + n) % n;
+      currWall = nextWallIdx;
       currDist = forward ? 0 : segments[currWall].lengthCm;
 
       if (currWall === pTo.wallIndex) {
@@ -437,16 +464,18 @@ function computeDetourAndVertical(
       if (op.distanceFromCornerCm > minD && op.distanceFromCornerCm < maxD) {
         const opBottom = op.kind === 'window' ? (op.sillHeightCm ?? 95) : 0;
         const opTop = opBottom + op.heightCm;
-        detourCount += 1;
 
         if (routingMode === 'ceiling' && routeZCm >= opBottom && routeZCm < opTop) {
+          detourCount += 1;
           const lintelHeight = opTop + 10;
           verticalCm = verticalCm.plus(
             new Decimal(lintelHeight).minus(routeZCm).times(2)
           );
         } else if (routingMode === 'floor' && op.kind === 'window' && routeZCm >= opBottom && routeZCm < opTop) {
+          detourCount += 1;
           verticalCm = verticalCm.plus(new Decimal(20));
         } else if (routingMode === 'floor' && (op.kind === 'door' || op.kind === 'passage') && routeZCm < opTop) {
+          detourCount += 1;
           const lintelHeight = opTop + 10;
           verticalCm = verticalCm.plus(
             new Decimal(lintelHeight).minus(routeZCm).times(2)
@@ -589,6 +618,7 @@ function createRouteSegment(params: {
   parallelOffsetCm?: number;
   openings: Opening2D[];
   room?: Room2D;
+  roomHasFalseCeiling?: boolean;
   wallGraph?: WallGraph;
   useWallGraph?: boolean;
   avoidRoomTypes?: RoomType[];
@@ -599,8 +629,11 @@ function createRouteSegment(params: {
   toEl?: MepElement2D;
   usesProvisionalOrigin?: boolean;
 }): ComputedRouteSegment {
+  const effectiveRoomHasFT =
+    params.roomHasFalseCeiling ?? (params.routingMode === 'ceiling');
   const isUpperWallBand =
-    params.routingMode === 'floor' && params.kind === 'elec_c1_lighting';
+    !effectiveRoomHasFT &&
+    (params.kind === 'elec_c1_lighting' || params.kind === 'elec_c2_sockets');
   const roomCeilingCm = params.room?.ceilingHeightCm ?? 260;
 
   let perimeterCandidate =
@@ -632,7 +665,11 @@ function createRouteSegment(params: {
     );
   } else if (perimeterCandidate) {
     points = perimeterCandidate.points;
-  } else if (params.room && isUpperWallBand) {
+  } else if (
+    params.room &&
+    isUpperWallBand &&
+    params.toEl?.type === 'light_point'
+  ) {
     const pFrom = findClosestWallProjection(params.fromPos, params.room.polygon);
     const pTo = findClosestWallProjection(params.toPos, params.room.polygon);
     if (pFrom && pTo && pFrom.distanceToWallCm <= 20 && pTo.distanceToWallCm > 20) {
@@ -773,6 +810,8 @@ function createRouteSegment(params: {
     toZCm: params.toZCm,
     routeZCm: params.routeZCm,
     ceilingLegStartIndex,
+    isUpperWallBand,
+    roomHasFalseCeiling: effectiveRoomHasFT,
     diameterMm: params.diameterMm,
     horizontalMeters: horizontalMeters.toNumber(),
     verticalMeters: verticalMeters.toNumber(),
@@ -820,20 +859,22 @@ export function computeFloorplanRouting(
   const getRouteElevationCm = (roomId?: string, kind?: RouteLineKind): number => {
     const room = roomId ? roomById.get(roomId) : undefined;
     const roomCeilingCm = room?.ceilingHeightCm ?? floor.defaultCeilingHeightCm;
-    if (routingMode === 'floor') {
-      // En modo Sin falso techo (Rozas), el circuito de alumbrado C1 discurre por la franja alta
-      // reglamentaria de la pared (20-30 cm bajo techo, por encima de dinteles de puertas).
-      return kind === 'elec_c1_lighting' ? getUpperWallBandCm(roomCeilingCm) : 0;
+    const roomHasFT = resolveRoomHasFalseCeiling(room, floor);
+    if (!roomHasFT) {
+      // En estancia Sin falso techo (Rozas), tanto C1 (alumbrado) como C2 (fuerza/enchufes) discurren
+      // por la franja alta reglamentaria sobre dinteles (235 cm C1 / 230 cm C2) con bajada vertical,
+      // evitando cruzar suelos delante de puertas (REBT ITC-BT-21).
+      if (kind === 'elec_c1_lighting' || kind === 'elec_c2_sockets') {
+        return getUpperWallBandCm(roomCeilingCm, kind);
+      }
+      return 0;
     }
-    if (floor.falseCeilingHeightCm && floor.falseCeilingHeightCm > 0) {
-      return floor.falseCeilingHeightCm;
-    }
-    return roomCeilingCm;
+    return resolveRoomFalseCeilingHeightCm(room, floor);
   };
 
   const segments: ComputedRouteSegment[] = [];
 
-  // ── 1. ELECTRICIDAD (C1 Alumbrado vs C2 Fuerza) ───────────────────────────
+  // ── 1. ELECTRICIDAD (Todas las REG en MST + Estrella por estancia) ─────────
   const cgmp = mepElements.find((el) => el.type === 'cgmp');
   const cgmpPos: Point2D = cgmp ? { x: cgmp.x, y: cgmp.y } : fallbackAnchor;
   const cgmpZCm = cgmp ? cgmp.heightFromFloorCm : 160;
@@ -843,213 +884,579 @@ export function computeFloorplanRouting(
   const c1Targets = mepElements.filter((el) => C1_LIGHTING_TYPES.has(el.type));
   const c2Targets = mepElements.filter((el) => C2_SOCKET_TYPES.has(el.type));
 
-  const groupKeys = new Set<string>();
-  for (const el of [...c1Targets, ...c2Targets]) {
-    groupKeys.add(el.roomId ?? '__unassigned__');
-  }
+  const getElecGraphDist = (
+    aPos: Point2D,
+    aRoomId: string | undefined,
+    bPos: Point2D,
+    bRoomId: string | undefined,
+    preferCeiling: boolean
+  ): number => {
+    if (!preferCeiling) {
+      const wg = findWallGraphPath(wallGraph, aPos, bPos, {
+        fromRoomId: aRoomId,
+        toRoomId: bRoomId,
+        maxWallSnapCm: 35,
+        allowProjectToWall: true,
+      });
+      if (wg) return wg.totalWallCm;
+    }
+    return Math.abs(aPos.x - bPos.x) + Math.abs(aPos.y - bPos.y);
+  };
 
-  for (const groupKey of groupKeys) {
-    const room = groupKey !== '__unassigned__' ? roomById.get(groupKey) : undefined;
-    const roomJBox = junctionBoxes.find((jb) =>
-      groupKey === '__unassigned__' ? !jb.roomId : jb.roomId === groupKey
-    );
-
-    const routeZCmC1 = getRouteElevationCm(room?.id, 'elec_c1_lighting');
-    const routeZCmC2 = getRouteElevationCm(room?.id, 'elec_c2_sockets');
-    let hubPos: Point2D;
-    let hubZCm: number;
-    let hubEl: MepElement2D | undefined;
-    let hubProvisional = cgmpProvisional;
-
-    if (roomJBox) {
-      hubPos = { x: roomJBox.x, y: roomJBox.y };
-      hubZCm = roomJBox.heightFromFloorCm;
-      hubEl = roomJBox;
-    } else if (room) {
-      const virtualNode = getRoomEntryNode(room, openings, room.ceilingHeightCm);
-      hubPos = virtualNode.point;
-      hubZCm = virtualNode.heightCm;
-      hubProvisional = true;
-    } else {
-      hubPos = cgmpPos;
-      hubZCm = cgmpZCm;
+  if (junctionBoxes.length > 0) {
+    // 1A. Asignar cada mecanismo/luminaria a su REG más cercana (priorizando su propia estancia)
+    const regC1Loads = new Map<string, MepElement2D[]>();
+    const regC2Loads = new Map<string, MepElement2D[]>();
+    for (const jb of junctionBoxes) {
+      regC1Loads.set(jb.id, []);
+      regC2Loads.set(jb.id, []);
     }
 
-    const roomC1 = c1Targets.filter((el) =>
-      groupKey === '__unassigned__' ? !el.roomId : el.roomId === groupKey
-    );
-    const roomC2 = c2Targets.filter((el) =>
-      groupKey === '__unassigned__' ? !el.roomId : el.roomId === groupKey
-    );
+    const pickClosestRegForTarget = (el: MepElement2D): MepElement2D => {
+      const sameRoomRegs = junctionBoxes.filter((jb) =>
+        el.roomId ? jb.roomId === el.roomId : !jb.roomId
+      );
+      const pool = sameRoomRegs.length > 0 ? sameRoomRegs : junctionBoxes;
+      if (pool.length === 1) return pool[0];
 
-    // Sin CGMP ni Caja de Registro en la estancia: encadenar elementos por el perímetro sin lanzar líneas al centro vacío
-    if (!cgmp && !roomJBox && room) {
-      if (roomC1.length > 1) {
-        for (let i = 0; i < roomC1.length - 1; i += 1) {
-          const fromEl = roomC1[i];
-          const toEl = roomC1[i + 1];
-          segments.push(
-            createRouteSegment({
-              id: `elec-c1-perim-${fromEl.id}-${toEl.id}`,
-              trade: 'electricidad',
-              kind: 'elec_c1_lighting',
-              label: `C1 Alumbrado (Perímetro ${room.name}) → ${toEl.label || toEl.type}`,
-              fromPos: { x: fromEl.x, y: fromEl.y },
-              toPos: { x: toEl.x, y: toEl.y },
-              fromZCm: fromEl.heightFromFloorCm,
-              toZCm: toEl.heightFromFloorCm,
-              routeZCm: routeZCmC1,
-              routingMode,
-              contingencyPercent: safeContingency,
-              parallelOffsetCm: -3,
-              openings,
-              room,
-              fromEl,
-              toEl,
-              usesProvisionalOrigin: true,
-            })
+      const elRoom = el.roomId ? roomById.get(el.roomId) : undefined;
+      const elRoomHasFT = resolveRoomHasFalseCeiling(elRoom, floor);
+      let bestReg = pool[0];
+      let bestCost = Infinity;
+
+      for (const candidate of pool) {
+        let cost: number;
+        if (el.type === 'light_point') {
+          cost = distanceBetween(candidate, el);
+        } else if (
+          elRoom &&
+          sameRoomRegs.length > 0 &&
+          !elRoomHasFT
+        ) {
+          const perim = buildPerimeterRoomPath(
+            elRoom,
+            { x: candidate.x, y: candidate.y },
+            { x: el.x, y: el.y },
+            openings,
+            'floor',
+            0,
+            { isUpperWallBand: true }
+          );
+          if (perim) {
+            let len = 0;
+            for (let i = 0; i < perim.points.length - 1; i += 1) {
+              len +=
+                Math.abs(perim.points[i + 1].x - perim.points[i].x) +
+                Math.abs(perim.points[i + 1].y - perim.points[i].y);
+            }
+            cost = len;
+          } else {
+            cost = getElecGraphDist(
+              candidate,
+              candidate.roomId,
+              el,
+              el.roomId,
+              elRoomHasFT
+            );
+          }
+        } else {
+          cost = getElecGraphDist(
+            candidate,
+            candidate.roomId,
+            el,
+            el.roomId,
+            elRoomHasFT
           );
         }
-      }
-      if (roomC2.length > 1) {
-        for (let i = 0; i < roomC2.length - 1; i += 1) {
-          const fromEl = roomC2[i];
-          const toEl = roomC2[i + 1];
-          segments.push(
-            createRouteSegment({
-              id: `elec-c2-perim-${fromEl.id}-${toEl.id}`,
-              trade: 'electricidad',
-              kind: 'elec_c2_sockets',
-              label: `C2 Tomas (Perímetro ${room.name}) → ${toEl.label || toEl.type}`,
-              fromPos: { x: fromEl.x, y: fromEl.y },
-              toPos: { x: toEl.x, y: toEl.y },
-              fromZCm: fromEl.heightFromFloorCm,
-              toZCm: toEl.heightFromFloorCm,
-              routeZCm: routeZCmC2,
-              routingMode,
-              contingencyPercent: safeContingency,
-              parallelOffsetCm: 3,
-              openings,
-              room,
-              fromEl,
-              toEl,
-              usesProvisionalOrigin: true,
-            })
-          );
+
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestReg = candidate;
         }
       }
-      continue;
+      return bestReg;
+    };
+
+    for (const el of c1Targets) {
+      const assigned = pickClosestRegForTarget(el);
+      regC1Loads.get(assigned.id)?.push(el);
+    }
+    for (const el of c2Targets) {
+      const assigned = pickClosestRegForTarget(el);
+      regC2Loads.get(assigned.id)?.push(el);
     }
 
-    // Troncales CGMP -> Caja de registro / nodo de estancia
-    const isInterRoomTrunk = Boolean(cgmp && room && cgmp.roomId !== room.id);
-    if (roomC1.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
-      segments.push(
-        createRouteSegment({
-          id: `elec-trunk-c1-${groupKey}`,
-          trade: 'electricidad',
-          kind: 'elec_c1_lighting',
-          label: `Troncal C1 Alumbrado (${room?.name ?? 'General'})`,
-          fromPos: cgmpPos,
-          toPos: hubPos,
-          fromZCm: cgmpZCm,
-          toZCm: hubZCm,
-          routeZCm: routeZCmC1,
-          routingMode,
-          contingencyPercent: safeContingency,
-          parallelOffsetCm: -4,
-          openings,
-          room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
-          wallGraph,
-          useWallGraph: routingMode === 'floor' && isInterRoomTrunk,
-          allowWallProject: isInterRoomTrunk,
-          fromEl: cgmp,
-          toEl: hubEl,
-          usesProvisionalOrigin: hubProvisional,
-        })
-      );
+    // 1B. Construir MST (Prim) desde CGMP conectando TODAS las REG sin dejar ninguna huérfana
+    interface MstNode {
+      id: string;
+      pos: Point2D;
+      zCm: number;
+      roomId?: string;
+      el?: MepElement2D;
+      isRoot: boolean;
     }
 
-    if (roomC2.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
-      const trunkC2RouteZCm =
-        routingMode === 'floor' && isInterRoomTrunk ? routeZCmC1 : routeZCmC2;
-      segments.push(
-        createRouteSegment({
-          id: `elec-trunk-c2-${groupKey}`,
-          trade: 'electricidad',
-          kind: 'elec_c2_sockets',
-          label: `Troncal C2 Fuerza (${room?.name ?? 'General'})`,
-          fromPos: cgmpPos,
-          toPos: hubPos,
-          fromZCm: cgmpZCm,
-          toZCm: hubZCm,
-          routeZCm: trunkC2RouteZCm,
-          routingMode,
-          contingencyPercent: safeContingency,
-          parallelOffsetCm: 4,
-          openings,
-          room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
-          wallGraph,
-          useWallGraph: routingMode === 'floor' && isInterRoomTrunk,
-          allowWallProject: isInterRoomTrunk,
-          fromEl: cgmp,
-          toEl: hubEl,
-          usesProvisionalOrigin: hubProvisional,
-        })
-      );
+    const mstNodes: MstNode[] = [
+      {
+        id: '__cgmp_root__',
+        pos: cgmpPos,
+        zCm: cgmpZCm,
+        roomId: cgmp?.roomId,
+        el: cgmp,
+        isRoot: true,
+      },
+      ...junctionBoxes.map((jb) => ({
+        id: jb.id,
+        pos: { x: jb.x, y: jb.y },
+        zCm: jb.heightFromFloorCm,
+        roomId: jb.roomId,
+        el: jb,
+        isRoot: false,
+      })),
+    ];
+
+    const visited = new Set<string>(['__cgmp_root__']);
+    const parentOf = new Map<string, string>();
+    const childrenOf = new Map<string, string[]>();
+    for (const n of mstNodes) childrenOf.set(n.id, []);
+
+    while (visited.size < mstNodes.length) {
+      let bestFrom: MstNode | undefined;
+      let bestTo: MstNode | undefined;
+      let bestCost = Infinity;
+
+      for (const u of mstNodes) {
+        if (!visited.has(u.id)) continue;
+        const uRoom = u.roomId ? roomById.get(u.roomId) : undefined;
+        const uHasFT = resolveRoomHasFalseCeiling(uRoom, floor);
+
+        for (const v of mstNodes) {
+          if (visited.has(v.id)) continue;
+          const vRoom = v.roomId ? roomById.get(v.roomId) : undefined;
+          const vHasFT = resolveRoomHasFalseCeiling(vRoom, floor);
+          const bothCeiling = uHasFT && vHasFT;
+          const cost = getElecGraphDist(
+            u.pos,
+            u.roomId,
+            v.pos,
+            v.roomId,
+            bothCeiling
+          );
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestFrom = u;
+            bestTo = v;
+          }
+        }
+      }
+
+      if (!bestFrom || !bestTo) break;
+      visited.add(bestTo.id);
+      parentOf.set(bestTo.id, bestFrom.id);
+      childrenOf.get(bestFrom.id)?.push(bestTo.id);
     }
 
-    // Derivaciones individuales a cada punto C1 / C2
-    for (const target of roomC1) {
-      segments.push(
-        createRouteSegment({
-          id: `elec-c1-${target.id}`,
-          trade: 'electricidad',
-          kind: 'elec_c1_lighting',
-          label: `C1 Alumbrado → ${target.label || target.type}`,
-          fromPos: hubPos,
-          toPos: { x: target.x, y: target.y },
-          fromZCm: hubZCm,
-          toZCm: target.heightFromFloorCm,
-          routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
-          routingMode,
-          contingencyPercent: safeContingency,
-          parallelOffsetCm: -3,
-          openings,
-          room,
-          wallGraph,
-          useWallGraph: routingMode === 'floor',
-          fromEl: hubEl,
-          toEl: target,
-          usesProvisionalOrigin: hubProvisional,
-        })
-      );
+    const subtreeHasC1 = new Map<string, boolean>();
+    const subtreeHasC2 = new Map<string, boolean>();
+    const computeSubtreeLoads = (nodeId: string): { c1: boolean; c2: boolean } => {
+      let hasC1 = (regC1Loads.get(nodeId)?.length ?? 0) > 0;
+      let hasC2 = (regC2Loads.get(nodeId)?.length ?? 0) > 0;
+      for (const childId of childrenOf.get(nodeId) ?? []) {
+        const sub = computeSubtreeLoads(childId);
+        if (sub.c1) hasC1 = true;
+        if (sub.c2) hasC2 = true;
+      }
+      subtreeHasC1.set(nodeId, hasC1);
+      subtreeHasC2.set(nodeId, hasC2);
+      return { c1: hasC1, c2: hasC2 };
+    };
+    computeSubtreeLoads('__cgmp_root__');
+
+    const regCountByRoom = new Map<string, number>();
+    for (const jb of junctionBoxes) {
+      const k = jb.roomId ?? '__unassigned__';
+      regCountByRoom.set(k, (regCountByRoom.get(k) ?? 0) + 1);
     }
 
-    for (const target of roomC2) {
-      segments.push(
-        createRouteSegment({
-          id: `elec-c2-${target.id}`,
-          trade: 'electricidad',
-          kind: 'elec_c2_sockets',
-          label: `C2 Tomas → ${target.label || target.type}`,
-          fromPos: hubPos,
-          toPos: { x: target.x, y: target.y },
-          fromZCm: hubZCm,
-          toZCm: target.heightFromFloorCm,
-          routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
-          routingMode,
-          contingencyPercent: safeContingency,
-          parallelOffsetCm: 3,
-          openings,
-          room,
-          wallGraph,
-          useWallGraph: routingMode === 'floor',
-          fromEl: hubEl,
-          toEl: target,
-          usesProvisionalOrigin: hubProvisional,
-        })
+    const mstNodeById = new Map(mstNodes.map((n) => [n.id, n]));
+    for (const jb of junctionBoxes) {
+      const parentId = parentOf.get(jb.id) ?? '__cgmp_root__';
+      const parentNode = mstNodeById.get(parentId)!;
+      const jbRoom = jb.roomId ? roomById.get(jb.roomId) : undefined;
+      const parentRoom = parentNode.roomId
+        ? roomById.get(parentNode.roomId)
+        : undefined;
+      const sameRoom =
+        parentNode.roomId && parentNode.roomId === jb.roomId
+          ? jbRoom
+          : undefined;
+      const parentHasFT = resolveRoomHasFalseCeiling(parentRoom, floor);
+      const jbHasFT = resolveRoomHasFalseCeiling(jbRoom, floor);
+      const trunkHasFT = Boolean(
+        parentHasFT && jbHasFT && (parentNode.roomId === jb.roomId || !cgmpProvisional)
       );
+      const trunkEffectiveHasFT = parentNode.roomId && jb.roomId && parentNode.roomId !== jb.roomId
+        ? parentHasFT && jbHasFT
+        : jbHasFT;
+      const isSoleInRoom = (regCountByRoom.get(jb.roomId ?? '__unassigned__') ?? 0) === 1;
+      const legacyGroupKey = jb.roomId ?? '__unassigned__';
+      const useLegacyTrunkId = isSoleInRoom;
+
+      const hasC1 = subtreeHasC1.get(jb.id) ?? false;
+      const hasC2 = subtreeHasC2.get(jb.id) ?? false;
+      const emitC1 = hasC1 || !hasC2;
+
+      const trunkRouteZCmC1 = trunkEffectiveHasFT
+        ? resolveRoomFalseCeilingHeightCm(jbRoom ?? parentRoom, floor)
+        : getUpperWallBandCm(
+            jbRoom?.ceilingHeightCm ??
+              parentRoom?.ceilingHeightCm ??
+              floor.defaultCeilingHeightCm,
+            'elec_c1_lighting'
+          );
+      const trunkRouteZCmC2 = trunkEffectiveHasFT
+        ? resolveRoomFalseCeilingHeightCm(jbRoom ?? parentRoom, floor)
+        : getUpperWallBandCm(
+            jbRoom?.ceilingHeightCm ??
+              parentRoom?.ceilingHeightCm ??
+              floor.defaultCeilingHeightCm,
+            'elec_c2_sockets'
+          );
+
+      const isInterRoomTrunk = parentNode.roomId !== jb.roomId;
+      const shouldUseWallGraphTrunk =
+        !trunkEffectiveHasFT && (isInterRoomTrunk || !sameRoom);
+
+      if (emitC1 && distanceBetween(parentNode.pos, { x: jb.x, y: jb.y }) >= 1) {
+        segments.push(
+          createRouteSegment({
+            id: useLegacyTrunkId
+              ? `elec-trunk-c1-${legacyGroupKey}`
+              : `elec-trunk-c1-${jb.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c1_lighting',
+            label: `Troncal C1 Alumbrado (${jbRoom?.name ?? 'General'})`,
+            fromPos: parentNode.pos,
+            toPos: { x: jb.x, y: jb.y },
+            fromZCm: parentNode.zCm,
+            toZCm: jb.heightFromFloorCm,
+            routeZCm: trunkRouteZCmC1,
+            routingMode: trunkEffectiveHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: trunkEffectiveHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: sameRoom ? 4 : -4,
+            openings,
+            room: sameRoom,
+            wallGraph,
+            useWallGraph: shouldUseWallGraphTrunk,
+            allowWallProject: isInterRoomTrunk || trunkHasFT,
+            fromEl: parentNode.el,
+            toEl: jb,
+            usesProvisionalOrigin: parentNode.isRoot && cgmpProvisional,
+          })
+        );
+      }
+
+      if (hasC2 && distanceBetween(parentNode.pos, { x: jb.x, y: jb.y }) >= 1) {
+        segments.push(
+          createRouteSegment({
+            id: useLegacyTrunkId
+              ? `elec-trunk-c2-${legacyGroupKey}`
+              : `elec-trunk-c2-${jb.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c2_sockets',
+            label: `Troncal C2 Fuerza (${jbRoom?.name ?? 'General'})`,
+            fromPos: parentNode.pos,
+            toPos: { x: jb.x, y: jb.y },
+            fromZCm: parentNode.zCm,
+            toZCm: jb.heightFromFloorCm,
+            routeZCm: trunkRouteZCmC2,
+            routingMode: trunkEffectiveHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: trunkEffectiveHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: sameRoom ? 5 : 4,
+            openings,
+            room: sameRoom,
+            wallGraph,
+            useWallGraph: shouldUseWallGraphTrunk,
+            allowWallProject: isInterRoomTrunk || trunkHasFT,
+            fromEl: parentNode.el,
+            toEl: jb,
+            usesProvisionalOrigin: parentNode.isRoot && cgmpProvisional,
+          })
+        );
+      }
+
+      // 1C. Derivaciones en estrella desde esta REG hacia cada mecanismo/luminaria asignado
+      for (const target of regC1Loads.get(jb.id) ?? []) {
+        const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+        const targetRoomHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
+        const sameTargetRoom =
+          jb.roomId && jb.roomId === target.roomId ? targetRoom : undefined;
+        segments.push(
+          createRouteSegment({
+            id: `elec-c1-${target.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c1_lighting',
+            label: `C1 Alumbrado → ${target.label || target.type}`,
+            fromPos: { x: jb.x, y: jb.y },
+            toPos: { x: target.x, y: target.y },
+            fromZCm: jb.heightFromFloorCm,
+            toZCm: target.heightFromFloorCm,
+            routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
+            routingMode: targetRoomHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: targetRoomHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: sameTargetRoom ? 3 : -3,
+            openings,
+            room: sameTargetRoom,
+            wallGraph,
+            useWallGraph: !targetRoomHasFT,
+            fromEl: jb,
+            toEl: target,
+            usesProvisionalOrigin: cgmpProvisional,
+          })
+        );
+      }
+
+      for (const target of regC2Loads.get(jb.id) ?? []) {
+        const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+        const targetRoomHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
+        const sameTargetRoom =
+          jb.roomId && jb.roomId === target.roomId ? targetRoom : undefined;
+        segments.push(
+          createRouteSegment({
+            id: `elec-c2-${target.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c2_sockets',
+            label: `C2 Tomas → ${target.label || target.type}`,
+            fromPos: { x: jb.x, y: jb.y },
+            toPos: { x: target.x, y: target.y },
+            fromZCm: jb.heightFromFloorCm,
+            toZCm: target.heightFromFloorCm,
+            routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
+            routingMode: targetRoomHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: targetRoomHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: sameTargetRoom ? 5 : 3,
+            openings,
+            room: sameTargetRoom,
+            wallGraph,
+            useWallGraph: !targetRoomHasFT,
+            fromEl: jb,
+            toEl: target,
+            usesProvisionalOrigin: cgmpProvisional,
+          })
+        );
+      }
+    }
+  } else {
+    // Sin cajas de registro en la planta: mantener trazado perimetral o nodo virtual junto a puerta
+    const groupKeys = new Set<string>();
+    for (const el of [...c1Targets, ...c2Targets]) {
+      groupKeys.add(el.roomId ?? '__unassigned__');
+    }
+
+    for (const groupKey of groupKeys) {
+      const room = groupKey !== '__unassigned__' ? roomById.get(groupKey) : undefined;
+      const roomHasFT = resolveRoomHasFalseCeiling(room, floor);
+      const effectiveMode: RoutingMode = roomHasFT ? 'ceiling' : 'floor';
+      const routeZCmC1 = getRouteElevationCm(room?.id, 'elec_c1_lighting');
+      const routeZCmC2 = getRouteElevationCm(room?.id, 'elec_c2_sockets');
+
+      let hubPos: Point2D;
+      let hubZCm: number;
+      let hubProvisional = cgmpProvisional;
+
+      if (room) {
+        const virtualNode = getRoomEntryNode(room, openings, room.ceilingHeightCm);
+        hubPos = virtualNode.point;
+        hubZCm = virtualNode.heightCm;
+        hubProvisional = true;
+      } else {
+        hubPos = cgmpPos;
+        hubZCm = cgmpZCm;
+      }
+
+      const roomC1 = c1Targets.filter((el) =>
+        groupKey === '__unassigned__' ? !el.roomId : el.roomId === groupKey
+      );
+      const roomC2 = c2Targets.filter((el) =>
+        groupKey === '__unassigned__' ? !el.roomId : el.roomId === groupKey
+      );
+
+      if (!cgmp && room) {
+        if (roomC1.length > 1) {
+          for (let i = 0; i < roomC1.length - 1; i += 1) {
+            const fromEl = roomC1[i];
+            const toEl = roomC1[i + 1];
+            segments.push(
+              createRouteSegment({
+                id: `elec-c1-perim-${fromEl.id}-${toEl.id}`,
+                trade: 'electricidad',
+                kind: 'elec_c1_lighting',
+                label: `C1 Alumbrado (Perímetro ${room.name}) → ${toEl.label || toEl.type}`,
+                fromPos: { x: fromEl.x, y: fromEl.y },
+                toPos: { x: toEl.x, y: toEl.y },
+                fromZCm: fromEl.heightFromFloorCm,
+                toZCm: toEl.heightFromFloorCm,
+                routeZCm: routeZCmC1,
+                routingMode: effectiveMode,
+                roomHasFalseCeiling: roomHasFT,
+                contingencyPercent: safeContingency,
+                parallelOffsetCm: 3,
+                openings,
+                room,
+                fromEl,
+                toEl,
+                usesProvisionalOrigin: true,
+              })
+            );
+          }
+        }
+        if (roomC2.length > 1) {
+          for (let i = 0; i < roomC2.length - 1; i += 1) {
+            const fromEl = roomC2[i];
+            const toEl = roomC2[i + 1];
+            segments.push(
+              createRouteSegment({
+                id: `elec-c2-perim-${fromEl.id}-${toEl.id}`,
+                trade: 'electricidad',
+                kind: 'elec_c2_sockets',
+                label: `C2 Tomas (Perímetro ${room.name}) → ${toEl.label || toEl.type}`,
+                fromPos: { x: fromEl.x, y: fromEl.y },
+                toPos: { x: toEl.x, y: toEl.y },
+                fromZCm: fromEl.heightFromFloorCm,
+                toZCm: toEl.heightFromFloorCm,
+                routeZCm: routeZCmC2,
+                routingMode: effectiveMode,
+                roomHasFalseCeiling: roomHasFT,
+                contingencyPercent: safeContingency,
+                parallelOffsetCm: 5,
+                openings,
+                room,
+                fromEl,
+                toEl,
+                usesProvisionalOrigin: true,
+              })
+            );
+          }
+        }
+        continue;
+      }
+
+      const isInterRoomTrunk = Boolean(cgmp && room && cgmp.roomId !== room.id);
+      const cgmpRoom = cgmp?.roomId ? roomById.get(cgmp.roomId) : undefined;
+      const trunkHasFT =
+        isInterRoomTrunk
+          ? resolveRoomHasFalseCeiling(cgmpRoom, floor) && roomHasFT
+          : roomHasFT;
+
+      if (roomC1.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
+        segments.push(
+          createRouteSegment({
+            id: `elec-trunk-c1-${groupKey}`,
+            trade: 'electricidad',
+            kind: 'elec_c1_lighting',
+            label: `Troncal C1 Alumbrado (${room?.name ?? 'General'})`,
+            fromPos: cgmpPos,
+            toPos: hubPos,
+            fromZCm: cgmpZCm,
+            toZCm: hubZCm,
+            routeZCm: routeZCmC1,
+            routingMode: trunkHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: trunkHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: cgmp?.roomId && cgmp.roomId === room?.id ? 4 : -4,
+            openings,
+            room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
+            wallGraph,
+            useWallGraph: !trunkHasFT && isInterRoomTrunk,
+            allowWallProject: isInterRoomTrunk,
+            fromEl: cgmp,
+            usesProvisionalOrigin: hubProvisional,
+          })
+        );
+      }
+
+      if (roomC2.length > 0 && distanceBetween(cgmpPos, hubPos) >= 1) {
+        segments.push(
+          createRouteSegment({
+            id: `elec-trunk-c2-${groupKey}`,
+            trade: 'electricidad',
+            kind: 'elec_c2_sockets',
+            label: `Troncal C2 Fuerza (${room?.name ?? 'General'})`,
+            fromPos: cgmpPos,
+            toPos: hubPos,
+            fromZCm: cgmpZCm,
+            toZCm: hubZCm,
+            routeZCm: routeZCmC2,
+            routingMode: trunkHasFT ? 'ceiling' : 'floor',
+            roomHasFalseCeiling: trunkHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: 5,
+            openings,
+            room: cgmp?.roomId && cgmp.roomId === room?.id ? room : undefined,
+            wallGraph,
+            useWallGraph: !trunkHasFT && isInterRoomTrunk,
+            allowWallProject: isInterRoomTrunk,
+            fromEl: cgmp,
+            usesProvisionalOrigin: hubProvisional,
+          })
+        );
+      }
+
+      for (const target of roomC1) {
+        segments.push(
+          createRouteSegment({
+            id: `elec-c1-${target.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c1_lighting',
+            label: `C1 Alumbrado → ${target.label || target.type}`,
+            fromPos: hubPos,
+            toPos: { x: target.x, y: target.y },
+            fromZCm: hubZCm,
+            toZCm: target.heightFromFloorCm,
+            routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
+            routingMode: effectiveMode,
+            roomHasFalseCeiling: roomHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: room ? 3 : -3,
+            openings,
+            room,
+            wallGraph,
+            useWallGraph: !roomHasFT,
+            toEl: target,
+            usesProvisionalOrigin: hubProvisional,
+          })
+        );
+      }
+
+      for (const target of roomC2) {
+        segments.push(
+          createRouteSegment({
+            id: `elec-c2-${target.id}`,
+            trade: 'electricidad',
+            kind: 'elec_c2_sockets',
+            label: `C2 Tomas → ${target.label || target.type}`,
+            fromPos: hubPos,
+            toPos: { x: target.x, y: target.y },
+            fromZCm: hubZCm,
+            toZCm: target.heightFromFloorCm,
+            routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
+            routingMode: effectiveMode,
+            roomHasFalseCeiling: roomHasFT,
+            contingencyPercent: safeContingency,
+            parallelOffsetCm: room ? 5 : 3,
+            openings,
+            room,
+            wallGraph,
+            useWallGraph: !roomHasFT,
+            toEl: target,
+            usesProvisionalOrigin: hubProvisional,
+          })
+        );
+      }
     }
   }
 
@@ -1070,8 +1477,14 @@ export function computeFloorplanRouting(
       boiler.roomId && boiler.roomId === manifold.roomId
         ? roomById.get(boiler.roomId)
         : undefined;
+    const targetWaterRoom = manifold.roomId
+      ? roomById.get(manifold.roomId)
+      : boiler.roomId
+        ? roomById.get(boiler.roomId)
+        : undefined;
+    const waterMainHasFT = resolveRoomHasFalseCeiling(targetWaterRoom, floor);
     const useWgWaterMain =
-      routingMode === 'floor' ||
+      !waterMainHasFT ||
       (rooms.length >= 2 && boiler.roomId !== manifold.roomId);
     segments.push(
       createRouteSegment({
@@ -1084,9 +1497,10 @@ export function computeFloorplanRouting(
         fromZCm: boiler.heightFromFloorCm,
         toZCm: manifold.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: waterMainHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: waterMainHasFT,
         contingencyPercent: safeContingency,
-        parallelOffsetCm: -3,
+        parallelOffsetCm: sameWaterRoom ? 3 : -3,
         openings,
         room: sameWaterRoom,
         wallGraph,
@@ -1105,9 +1519,10 @@ export function computeFloorplanRouting(
         fromZCm: boiler.heightFromFloorCm,
         toZCm: manifold.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: waterMainHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: waterMainHasFT,
         contingencyPercent: safeContingency,
-        parallelOffsetCm: 3,
+        parallelOffsetCm: sameWaterRoom ? 5 : 3,
         openings,
         room: sameWaterRoom,
         wallGraph,
@@ -1124,6 +1539,10 @@ export function computeFloorplanRouting(
 
   for (const target of waterAfAcsTargets) {
     const zCm = getRouteElevationCm(target.roomId);
+    const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+    const supplyRoom = supplyOrigin?.roomId ? roomById.get(supplyOrigin.roomId) : undefined;
+    const targetHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
+    const supplyHasFT = resolveRoomHasFalseCeiling(supplyRoom, floor);
     const sameRoom =
       supplyOrigin?.roomId && supplyOrigin.roomId === target.roomId && rooms.length >= 2
         ? roomById.get(target.roomId)
@@ -1133,8 +1552,9 @@ export function computeFloorplanRouting(
       Boolean(supplyOrigin?.roomId) &&
       Boolean(target.roomId) &&
       supplyOrigin?.roomId !== target.roomId;
+    const segHasFT = isInterRoomWater ? supplyHasFT && targetHasFT : targetHasFT;
     const useWgWater =
-      routingMode === 'floor' || isInterRoomWater;
+      !segHasFT || isInterRoomWater;
     segments.push(
       createRouteSegment({
         id: `water-af-${target.id}`,
@@ -1146,9 +1566,10 @@ export function computeFloorplanRouting(
         fromZCm: supplyZCm,
         toZCm: target.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: segHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: segHasFT,
         contingencyPercent: safeContingency,
-        parallelOffsetCm: -3,
+        parallelOffsetCm: sameRoom ? 3 : -3,
         openings,
         room: sameRoom,
         wallGraph,
@@ -1168,9 +1589,10 @@ export function computeFloorplanRouting(
         fromZCm: supplyZCm,
         toZCm: target.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: segHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: segHasFT,
         contingencyPercent: safeContingency,
-        parallelOffsetCm: 3,
+        parallelOffsetCm: sameRoom ? 5 : 3,
         openings,
         room: sameRoom,
         wallGraph,
@@ -1186,6 +1608,10 @@ export function computeFloorplanRouting(
   // Toma Solo AF: 1 sola línea AF azul (sin duplicar ACS)
   for (const target of waterAfOnlyTargets) {
     const zCm = getRouteElevationCm(target.roomId);
+    const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+    const supplyRoom = supplyOrigin?.roomId ? roomById.get(supplyOrigin.roomId) : undefined;
+    const targetHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
+    const supplyHasFT = resolveRoomHasFalseCeiling(supplyRoom, floor);
     const sameRoom =
       supplyOrigin?.roomId && supplyOrigin.roomId === target.roomId && rooms.length >= 2
         ? roomById.get(target.roomId)
@@ -1195,8 +1621,9 @@ export function computeFloorplanRouting(
       Boolean(supplyOrigin?.roomId) &&
       Boolean(target.roomId) &&
       supplyOrigin?.roomId !== target.roomId;
+    const segHasFT = isInterRoomWater ? supplyHasFT && targetHasFT : targetHasFT;
     const useWgWater =
-      routingMode === 'floor' || isInterRoomWater;
+      !segHasFT || isInterRoomWater;
     segments.push(
       createRouteSegment({
         id: `water-af-only-${target.id}`,
@@ -1208,9 +1635,10 @@ export function computeFloorplanRouting(
         fromZCm: supplyZCm,
         toZCm: target.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: segHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: segHasFT,
         contingencyPercent: safeContingency,
-        parallelOffsetCm: -3,
+        parallelOffsetCm: sameRoom ? 3 : -3,
         openings,
         room: sameRoom,
         wallGraph,
@@ -1224,7 +1652,12 @@ export function computeFloorplanRouting(
   }
 
   // Evacuación Desagüe PVC en Árbol Ramificado por Diámetros (CTE DB-HS 5)
-  const downspouts = openings.filter((op) => op.kind === 'downspout');
+  const holeDownspouts = openings.filter((op) => op.kind === 'downspout');
+  const mepDownspouts = mepElements.filter((el) => isDownspoutMepElement(el));
+  const downspouts: Array<{ x: number; y: number; roomId?: string }> = [
+    ...holeDownspouts.map((op) => ({ x: op.x, y: op.y, roomId: op.roomId })),
+    ...mepDownspouts.map((el) => ({ x: el.x, y: el.y, roomId: el.roomId })),
+  ];
   const drainElements = mepElements.filter((el) => isDrainElementType(el.type));
   const siphonBoxes = mepElements.filter((el) => el.type === 'siphon_box');
 
@@ -1239,7 +1672,7 @@ export function computeFloorplanRouting(
     const resolveDownspoutForPoint = (
       pt: Point2D
     ): { pos: Point2D; roomId?: string; isProvisional: boolean } => {
-      let bestDs: Opening2D | undefined;
+      let bestDs: { x: number; y: number; roomId?: string } | undefined;
       let bestDist = Infinity;
       for (const ds of downspouts) {
         const d = distanceBetween(pt, ds);
@@ -1256,6 +1689,17 @@ export function computeFloorplanRouting(
         };
       }
       return { pos: wetCoreAnchor, roomId: undefined, isProvisional: true };
+    };
+
+    const isDownspoutInsideOrOnRoom = (
+      dsTarget: { pos: Point2D; roomId?: string; isProvisional: boolean },
+      room?: Room2D
+    ): boolean => {
+      if (!room) return false;
+      if (dsTarget.isProvisional) return true;
+      if (dsTarget.roomId && dsTarget.roomId === room.id) return true;
+      const proj = findClosestWallProjection(dsTarget.pos, room.polygon);
+      return Boolean(proj && proj.distanceToWallCm <= 20);
     };
 
     const drainGroups = new Map<string, MepElement2D[]>();
@@ -1328,8 +1772,7 @@ export function computeFloorplanRouting(
           for (const siphon of siphons) {
             const sameRoomOut =
               Boolean(primaryWc) ||
-              (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
-              (dsTarget.isProvisional && Boolean(room));
+              isDownspoutInsideOrOnRoom(dsTarget, room);
             segments.push(
               createRouteSegment({
                 id: `drain-pvc-siphon-${siphon.id}`,
@@ -1386,9 +1829,7 @@ export function computeFloorplanRouting(
           const sec = secondaries[0];
           const secMount = resolveElementDrainMount(sec);
           const secDiam = resolveElementDrainDiameterMm(sec, room?.roomType);
-          const sameRoomOut =
-            (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
-            (dsTarget.isProvisional && Boolean(room));
+          const sameRoomOut = isDownspoutInsideOrOnRoom(dsTarget, room);
           segments.push(
             createRouteSegment({
               id: `drain-pvc-${sec.id}`,
@@ -1485,9 +1926,9 @@ export function computeFloorplanRouting(
               contingencyPercent: safeContingency,
               openings,
               diameterMm: 50,
-              forceDirectFloor: Boolean(dsTarget.isProvisional || dsTarget.roomId === room?.id),
+              forceDirectFloor: isDownspoutInsideOrOnRoom(dsTarget, room),
               wallGraph,
-              useWallGraph: rooms.length >= 2 && !dsTarget.isProvisional && dsTarget.roomId !== room?.id,
+              useWallGraph: rooms.length >= 2 && !isDownspoutInsideOrOnRoom(dsTarget, room),
               avoidRoomTypes: ['salon', 'dormitorio'],
               allowWallProject: true,
               fromEl: junctionEl,
@@ -1499,9 +1940,7 @@ export function computeFloorplanRouting(
         // Colector principal único Ø110 por inodoro (WC -> Bajante)
         for (const wc of wcs) {
           const wcDiam = resolveElementDrainDiameterMm(wc, room?.roomType);
-          const sameRoomOut =
-            (Boolean(dsTarget.roomId) && dsTarget.roomId === room?.id) ||
-            (dsTarget.isProvisional && Boolean(room));
+          const sameRoomOut = isDownspoutInsideOrOnRoom(dsTarget, room);
           segments.push(
             createRouteSegment({
               id: `drain-pvc-main-${wc.id}`,
@@ -1622,6 +2061,8 @@ export function computeFloorplanRouting(
       ? { x: nearestOutdoor.x, y: nearestOutdoor.y }
       : fallbackAnchor;
     const originZ = nearestOutdoor ? nearestOutdoor.heightFromFloorCm : 30;
+    const splitRoom = split.roomId ? roomById.get(split.roomId) : undefined;
+    const splitHasFT = resolveRoomHasFalseCeiling(splitRoom, floor);
     segments.push(
       createRouteSegment({
         id: `clima-refrig-${split.id}`,
@@ -1633,7 +2074,8 @@ export function computeFloorplanRouting(
         fromZCm: originZ,
         toZCm: split.heightFromFloorCm,
         routeZCm: getRouteElevationCm(split.roomId),
-        routingMode,
+        routingMode: splitHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: splitHasFT,
         contingencyPercent: safeContingency,
         parallelOffsetCm: 0,
         openings,
@@ -1649,6 +2091,8 @@ export function computeFloorplanRouting(
     const originPos: Point2D = boiler ? { x: boiler.x, y: boiler.y } : fallbackAnchor;
     const originZ = boiler ? boiler.heightFromFloorCm : 150;
     const zCm = getRouteElevationCm(rad.roomId);
+    const radRoom = rad.roomId ? roomById.get(rad.roomId) : undefined;
+    const radHasFT = resolveRoomHasFalseCeiling(radRoom, floor);
     segments.push(
       createRouteSegment({
         id: `clima-heat-ida-${rad.id}`,
@@ -1660,7 +2104,8 @@ export function computeFloorplanRouting(
         fromZCm: originZ,
         toZCm: rad.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: radHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: radHasFT,
         contingencyPercent: safeContingency,
         parallelOffsetCm: -2,
         openings,
@@ -1678,7 +2123,8 @@ export function computeFloorplanRouting(
         fromZCm: originZ,
         toZCm: rad.heightFromFloorCm,
         routeZCm: zCm,
-        routingMode,
+        routingMode: radHasFT ? 'ceiling' : 'floor',
+        roomHasFalseCeiling: radHasFT,
         contingencyPercent: safeContingency,
         parallelOffsetCm: 2,
         openings,

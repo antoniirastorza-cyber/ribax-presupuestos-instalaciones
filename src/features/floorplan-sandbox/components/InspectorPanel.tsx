@@ -785,6 +785,92 @@ export function InspectorPanel({
                 />
               </div>
             </div>
+
+            <div className="p-2.5 rounded-lg border border-border bg-muted/20 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold text-foreground">
+                  Techo de esta estancia
+                </label>
+                {selectedRoom.hasFalseCeiling === undefined && (
+                  <span className="text-[10px] text-muted-foreground">
+                    Hereda: {floorRoutingMode === 'ceiling' ? 'Con falso techo' : 'Rozas'}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateRoom(selectedRoom.id, {
+                      hasFalseCeiling: undefined,
+                      falseCeilingHeightCm: undefined,
+                    })
+                  }
+                  className={`py-1 px-1.5 rounded border text-[11px] font-medium transition-colors ${
+                    selectedRoom.hasFalseCeiling === undefined
+                      ? 'border-primary bg-primary/15 text-primary font-semibold'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Heredar
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateRoom(selectedRoom.id, { hasFalseCeiling: false })
+                  }
+                  className={`py-1 px-1.5 rounded border text-[11px] font-medium transition-colors ${
+                    selectedRoom.hasFalseCeiling === false
+                      ? 'border-primary bg-primary/15 text-primary font-semibold'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Rozas
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateRoom(selectedRoom.id, {
+                      hasFalseCeiling: true,
+                      falseCeilingHeightCm:
+                        selectedRoom.falseCeilingHeightCm ??
+                        Math.max(210, selectedRoom.ceilingHeightCm - 15),
+                    })
+                  }
+                  className={`py-1 px-1.5 rounded border text-[11px] font-medium transition-colors ${
+                    selectedRoom.hasFalseCeiling === true
+                      ? 'border-primary bg-primary/15 text-primary font-semibold'
+                      : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Falso techo
+                </button>
+              </div>
+              {selectedRoom.hasFalseCeiling === true && (
+                <div>
+                  <label className="block text-[10px] text-muted-foreground mb-1">
+                    Altura libre falso techo
+                  </label>
+                  <NumericInput
+                    value={
+                      selectedRoom.falseCeilingHeightCm ??
+                      Math.max(210, selectedRoom.ceilingHeightCm - 15)
+                    }
+                    onChange={(val) =>
+                      onUpdateRoom(selectedRoom.id, {
+                        falseCeilingHeightCm: Math.min(
+                          selectedRoom.ceilingHeightCm - 5,
+                          Math.max(180, val)
+                        ),
+                      })
+                    }
+                    min={180}
+                    max={Math.max(190, selectedRoom.ceilingHeightCm - 5)}
+                    suffix="cm"
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="pt-2 border-t border-border">

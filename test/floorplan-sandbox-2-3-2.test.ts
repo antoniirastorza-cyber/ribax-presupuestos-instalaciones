@@ -560,11 +560,12 @@ describe('Floorplan Sandbox FIX 2.3.2', () => {
     );
 
     const sockSeg = floorRouting.segments.find((s) => s.id === 'elec-c2-sock-c2-other')!;
-    // Directo sobre dintel: 2.40 m horizontal (en lugar de rodear 19.60 m de las otras 3 paredes)
+    // En modo Sin falso techo (Rozas) C2 discurre por franja alta (230 cm) por encima del dintel (203 cm) sin cruzar el suelo de la puerta:
+    // Horizontal = 2.40 m, sin desvío sobre dintel (detourCount = 0), bajada vertical 230 -> 30 cm = 2.00 m -> Total = 4.40 m
+    expect(sockSeg.routeZCm).toBe(230);
     expect(sockSeg.horizontalMeters).toBe(2.4);
-    expect(sockSeg.detourCount).toBe(1);
-    // Vertical = 2.30 (bajada caja->suelo) + 0.30 (subida suelo->toma) + 4.26 (rodeo dintel 213*2) = 6.86 m; Total = 9.26 m
-    expect(sockSeg.netMeters).toBe(9.26);
+    expect(sockSeg.detourCount).toBe(0);
+    expect(sockSeg.netMeters).toBe(4.4);
   });
 
   it('keeps C1 realistic in multi-room QA layout (29.2 m2) between Sin falso techo and Con falso techo without looping 35 m', () => {
