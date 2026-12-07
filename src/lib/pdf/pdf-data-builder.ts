@@ -47,6 +47,7 @@ import {
 import {
   calculatePolygonAreaM2,
   getPolygonCentroid,
+  getWallSegments,
 } from '../../features/floorplan-sandbox/lib/geometry';
 import {
   MEP_CATALOG_BY_TYPE,
@@ -117,6 +118,10 @@ export interface WorkOrderVectorFloorOpening {
   x: number;
   y: number;
   widthCm: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
 }
 
 export interface WorkOrderVectorFloorMepMarker {
@@ -151,12 +156,19 @@ export interface WorkOrderVectorWallElevation {
   sheet: WallElevationSheet;
 }
 
+export interface WorkOrderPdfOptions {
+  includePassThroughWalls?: boolean;
+}
+
 export interface WorkOrderFloorplanAnnex {
   summary: FloorplanSummaryMetrics;
   snapshots: FloorplanPdfSnapshotItem[];
   wallStakeoutRows: WorkOrderWallStakeoutRow[];
   vectorFloorPlans: WorkOrderVectorFloorPlan[];
   vectorElevations: WorkOrderVectorWallElevation[];
+  totalElevationsWithItemsCount: number;
+  totalElevationsAllCount: number;
+  includePassThroughWalls: boolean;
 }
 
 export interface ClientPdfOptions {
@@ -1281,8 +1293,10 @@ function stripPricesFromWorkOrderText(text: string): string {
 
 export function buildWorkOrderPdfData(
   estimate: Estimate,
-  auditReport?: TechnicalAuditReport
+  auditReport?: TechnicalAuditReport,
+  options: WorkOrderPdfOptions = {}
 ): WorkOrderPdfData {
+  const includePassThroughWalls = Boolean(options.includePassThroughWalls);
   const legalTerms = resolveEffectiveLegalTerms(estimate);
   const meta = buildHeaderMeta(estimate, legalTerms);
   const audit = auditReport ?? runTechnicalAudit(estimate);
@@ -1512,7 +1526,7 @@ export function buildWorkOrderPdfData(
 
     const wallStakeoutRows: WorkOrderWallStakeoutRow[] = [];
     const vectorFloorPlans: WorkOrderVectorFloorPlan[] = [];
-    const vectorElevations: WorkOrderVectorWallElevation[] = [];
+    const allVectorElevations: WorkOrderVectorWallElevation[] = [];
 
     for (const floor of fp.floors) {
       const fRooms = fp.rooms.filter((r) => r.floorId === floor.id);
@@ -1530,6 +1544,9 @@ export function buildWorkOrderPdfData(
 
       if (fRooms.length > 0) {
         let floorAreaDec = toDecimal(0);
+        const wallSegsByRoomId = new Map(
+          fRooms.map((rm) => [rm.id, getWallSegments(rm.polygon)])
+        );
         const vectorRooms: WorkOrderVectorFloorRoom[] = fRooms.map((room) => {
           const areaM2 = toDecimal(calculatePolygonAreaM2(room.polygon))
             .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
@@ -1553,13 +1570,30 @@ export function buildWorkOrderPdfData(
           rooms: vectorRooms,
           openings: fOpenings
             .filter((op) => op.kind === 'door' || op.kind === 'passage' || op.kind === 'window')
-            .map((op) => ({
-              id: op.id,
-              kind: op.kind,
-              x: op.x,
-              y: op.y,
-              widthCm: op.widthCm,
-            })),
+            .map((op) => {
+              const seg =
+                op.roomId && op.wallIndex !== undefined
+                  ? wallSegsByRoomId.get(op.roomId)?.[op.wallIndex]
+                  : undefined;
+              let ux = 1;
+              let uy = 0;
+              if (seg && seg.lengthCm > 0) {
+                ux = (seg.end.x - seg.start.x) / seg.lengthCm;
+                uy = (seg.end.y - seg.start.y) / seg.lengthCm;
+              }
+              const half = Math.max(15, op.widthCm / 2);
+              return {
+                id: op.id,
+                kind: op.kind,
+                x: op.x,
+                y: op.y,
+                widthCm: op.widthCm,
+                x1: op.x - ux * half,
+                y1: op.y - uy * half,
+                x2: op.x + ux * half,
+                y2: op.y + uy * half,
+              };
+            }),
           mepMarkers: fMep.map((el) => ({
             id: el.id,
             shortCode: MEP_CATALOG_BY_TYPE[el.type]?.shortCode ?? 'MEP',
@@ -1612,7 +1646,7 @@ export function buildWorkOrderPdfData(
             })),
           };
 
-          vectorElevations.push({
+          allVectorElevations.push({
             floorName: stripPricesFromWorkOrderText(floor.name),
             sheet: sanitizedSheet,
           });
@@ -1633,18 +1667,41 @@ export function buildWorkOrderPdfData(
       }
     }
 
+    // Ordenar estancias con mecanismos primero y por estancia/pared
+    allVectorElevations.sort((a, b) => {
+      const aHas = a.sheet.items.length > 0 ? 0 : 1;
+      const bHas = b.sheet.items.length > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      const floorCmp = a.floorName.localeCompare(b.floorName, 'es');
+      if (floorCmp !== 0) return floorCmp;
+      const roomCmp = a.sheet.roomName.localeCompare(b.sheet.roomName, 'es');
+      if (roomCmp !== 0) return roomCmp;
+      return a.sheet.wallIndex - b.sheet.wallIndex;
+    });
+
+    const elevationsWithItems = allVectorElevations.filter(
+      (ev) => ev.sheet.items.length > 0
+    );
+    const selectedVectorElevations =
+      !includePassThroughWalls && elevationsWithItems.length > 0
+        ? elevationsWithItems
+        : allVectorElevations;
+
     if (
       snapshots.length > 0 ||
       wallStakeoutRows.length > 0 ||
       vectorFloorPlans.length > 0 ||
-      vectorElevations.length > 0
+      selectedVectorElevations.length > 0
     ) {
       floorplanAnnex = {
         summary: fpSummary,
         snapshots,
         wallStakeoutRows,
         vectorFloorPlans,
-        vectorElevations,
+        vectorElevations: selectedVectorElevations,
+        totalElevationsWithItemsCount: elevationsWithItems.length,
+        totalElevationsAllCount: allVectorElevations.length,
+        includePassThroughWalls,
       };
     }
   }

@@ -85,6 +85,8 @@ export function Step5PdfExport({
     useState(true);
   const [includeClientElevations, setIncludeClientElevations] =
     useState(false);
+  const [includePassThroughWalls, setIncludePassThroughWalls] =
+    useState(false);
 
   // Confirmación explícita para emitir borradores cuando hay críticos en Paso 4
   const [allowDraftWithCriticals, setAllowDraftWithCriticals] = useState(false);
@@ -208,8 +210,11 @@ export function Step5PdfExport({
   );
 
   const workOrderPreviewData = useMemo(
-    () => buildWorkOrderPdfData(estimate, auditReport),
-    [estimate, auditReport]
+    () =>
+      buildWorkOrderPdfData(estimate, auditReport, {
+        includePassThroughWalls,
+      }),
+    [estimate, auditReport, includePassThroughWalls]
   );
 
   const canEmit = auditReport.isReadyForPdf || allowDraftWithCriticals;
@@ -245,7 +250,9 @@ export function Step5PdfExport({
         filenameSuffix: suffixTag ? `Estudio_Interno_${suffixTag}` : undefined,
       });
     }
-    return generateWorkOrderPdf(estimate, auditReport);
+    return generateWorkOrderPdf(estimate, auditReport, {
+      includePassThroughWalls,
+    });
   };
 
   const handleDownloadBothScenarios = () => {
@@ -925,14 +932,36 @@ export function Step5PdfExport({
                 0 importes en euros · Incluye casillas de control de ejecución y firma del técnico.
               </span>
               {workOrderPreviewData.floorplanAnnex && (
-                <span className="block pt-1 font-semibold text-emerald-800 dark:text-emerald-300">
-                  + Anexo Gráfico Automático: {workOrderPreviewData.floorplanAnnex.vectorFloorPlans.length} plano(s) 2D,{' '}
-                  {workOrderPreviewData.floorplanAnnex.vectorElevations.length} alzado(s) de pared con rozas
-                  {workOrderPreviewData.floorplanAnnex.snapshots.length > 0
-                    ? ` y ${workOrderPreviewData.floorplanAnnex.snapshots.length} captura(s) extra`
-                    : ''}
-                  .
-                </span>
+                <div className="pt-1.5 space-y-1.5">
+                  <span className="block font-semibold text-emerald-800 dark:text-emerald-300">
+                    + Anexo Gráfico Automático:{' '}
+                    {workOrderPreviewData.floorplanAnnex.vectorFloorPlans.length}{' '}
+                    plano(s) 2D,{' '}
+                    {workOrderPreviewData.floorplanAnnex.vectorElevations.length}{' '}
+                    alzado(s) de pared con rozas
+                    {workOrderPreviewData.floorplanAnnex.snapshots.length > 0
+                      ? ` y ${workOrderPreviewData.floorplanAnnex.snapshots.length} captura(s) extra`
+                      : ''}
+                    .
+                  </span>
+                  {workOrderPreviewData.floorplanAnnex.totalElevationsAllCount >
+                    workOrderPreviewData.floorplanAnnex.totalElevationsWithItemsCount && (
+                    <label className="flex items-start gap-2 text-[11px] text-muted-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includePassThroughWalls}
+                        onChange={(e) => setIncludePassThroughWalls(e.target.checked)}
+                        className="mt-0.5 w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                      />
+                      <span>
+                        Incluir también paredes solo de paso de rozas (+
+                        {workOrderPreviewData.floorplanAnnex.totalElevationsAllCount -
+                          workOrderPreviewData.floorplanAnnex.totalElevationsWithItemsCount}{' '}
+                        más)
+                      </span>
+                    </label>
+                  )}
+                </div>
               )}
             </div>
           </div>

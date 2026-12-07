@@ -1089,7 +1089,7 @@ export function syncFloorplanToEstimate(
     }
 
     const generalZoneName =
-      fRooms.length === 0 ? 'Medición General' : 'Distribución General';
+      fRooms.length === 0 ? 'Medición General' : 'Troncales / General';
     const generalBucket = createRoomBucket(
       `${floor.id}-general`,
       floor,
@@ -1360,11 +1360,16 @@ export function syncFloorplanToEstimate(
     ).items;
   }
 
-  // Fusión idempotente con capítulos existentes
+  // Fusión idempotente con capítulos existentes (limpia también partidas legacy de Medición Global)
   let replacedFloorplanItems = 0;
   let workingChapters: Chapter[] = estimate.chapters.map((chap) => {
     if (mode === 'replace_floorplan_items') {
-      const kept = chap.items.filter((it) => it.sourceOrigin !== 'floorplan');
+      const kept = chap.items.filter((it) => {
+        const isLegacyGlobal =
+          it.locationPath === 'Plano 2D/3D › Medición Global' &&
+          it.code.startsWith('PL-');
+        return it.sourceOrigin !== 'floorplan' && !isLegacyGlobal;
+      });
       replacedFloorplanItems += chap.items.length - kept.length;
       return { ...chap, items: kept };
     }

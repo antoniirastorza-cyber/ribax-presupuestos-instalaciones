@@ -242,22 +242,16 @@ export function Step2ScopeWorksheet({
       mode: FloorplanSyncMode,
       openModeAAfterSync = false
     ) => {
-      let summaryItems = 0;
-      let summaryArea = 0;
-      let summaryReplaced = 0;
-      let summaryRooms = 0;
-      let touchedChapterIds: string[] = [];
+      const syncPreview = syncFloorplanToEstimate(estimate, projectToSync, {
+        mode,
+        adminContext: adminSettings,
+      });
 
       onUpdateEstimate((prev) => {
         const res = syncFloorplanToEstimate(prev, projectToSync, {
           mode,
           adminContext: adminSettings,
         });
-        summaryItems = res.summary.itemsGenerated;
-        summaryArea = res.summary.totalAreaM2;
-        summaryReplaced = res.summary.replacedFloorplanItems;
-        summaryRooms = res.summary.roomsTouched;
-        touchedChapterIds = res.estimate.chapters.map((c) => c.id);
         if (!openModeAAfterSync) {
           return res.estimate;
         }
@@ -270,6 +264,7 @@ export function Step2ScopeWorksheet({
       if (openModeAAfterSync) {
         setIsFloorplanMaximized(false);
         setViewMode('chapters');
+        const touchedChapterIds = syncPreview.estimate.chapters.map((c) => c.id);
         if (touchedChapterIds.length > 0) {
           const expandAll: Record<string, boolean> = {};
           for (const cid of touchedChapterIds) {
@@ -280,12 +275,14 @@ export function Step2ScopeWorksheet({
       }
 
       setFloorplanSyncNotice(
-        `Sincronización completada: ${summaryItems} partida(s) en ${summaryRooms} estancia(s) reales sobre ${summaryArea} m² (${
-          summaryReplaced > 0 ? `${summaryReplaced} partidas del plano actualizadas` : 'tarifas Admin aplicadas'
+        `Sincronización completada: ${syncPreview.summary.itemsGenerated} partida(s) en ${syncPreview.summary.roomsTouched} estancia(s) reales sobre ${syncPreview.summary.totalAreaM2} m² (${
+          syncPreview.summary.replacedFloorplanItems > 0
+            ? `${syncPreview.summary.replacedFloorplanItems} partidas del plano actualizadas`
+            : 'tarifas Admin aplicadas'
         }).`
       );
     },
-    [adminSettings, onUpdateEstimate]
+    [adminSettings, estimate, onUpdateEstimate]
   );
 
   const handleToggleBudgetLaborOnly = useCallback(
