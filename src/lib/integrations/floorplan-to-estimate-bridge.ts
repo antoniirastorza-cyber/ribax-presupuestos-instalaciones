@@ -86,6 +86,9 @@ function makeMatComponent(
     yieldQuantity,
     unitCost,
     totalCost,
+    listPrice: unitCost,
+    discountPct: 0,
+    priceSource: 'Base Mercado',
   };
 }
 

@@ -14,6 +14,7 @@ import type {
   Estimate,
   FinancialLadder,
   FinancialScenarioId,
+  MaterialDiscountPolicy,
   VatRegimeType,
 } from '../../types/domain';
 
@@ -42,6 +43,7 @@ export interface PricingFactors {
   contingencyPct?: number; // default 0% (Imprevistos de obra)
   overheadPercentage?: number; // default 13% (Gastos Generales)
   industrialProfitPercentage?: number; // default 6% (Beneficio Industrial)
+  materialDiscountPolicy?: MaterialDiscountPolicy; // default 'retain_discount_on_pvp'
 }
 
 /**
@@ -56,25 +58,39 @@ export function calculateLineItemTotals(
   const contingencyPercent = factors.contingencyPct ?? 0;
   const ggPercent = factors.overheadPercentage ?? 13;
   const biPercent = factors.industrialProfitPercentage ?? 6;
+  const policy: MaterialDiscountPolicy =
+    factors.materialDiscountPolicy ?? 'retain_discount_on_pvp';
 
-  // Sum of direct cost per unit of item
+  // Sum of direct cost (real net) and sale direct cost (PVP on materials when retaining discount) per unit of item
   let unitCostDec = toDecimal(0);
+  let saleUnitCostDec = toDecimal(0);
   for (const comp of components) {
-    const compCost = toDecimal(comp.yieldQuantity).times(toDecimal(comp.unitCost));
+    const yieldDec = toDecimal(comp.yieldQuantity);
+    const compCost = yieldDec.times(toDecimal(comp.unitCost));
     unitCostDec = unitCostDec.plus(compCost);
+
+    const effectiveSaleRate =
+      policy === 'retain_discount_on_pvp' &&
+      comp.kind === 'material' &&
+      comp.listPrice !== undefined &&
+      comp.listPrice > comp.unitCost
+        ? comp.listPrice
+        : comp.unitCost;
+    saleUnitCostDec = saleUnitCostDec.plus(yieldDec.times(toDecimal(effectiveSaleRate)));
   }
   const unitCost = roundMoney(unitCostDec);
   const totalCost = multiplyMoney(unitCost, quantity);
+  const saleUnitCost = roundMoney(saleUnitCostDec);
 
   // Price Build formula standard in Spain:
-  // PVU = (CD * (1 + CI%)) * (1 + Imprevistos%) * (1 + GG% + BI%)
+  // PVU = (CD_venta * (1 + CI%)) * (1 + Imprevistos%) * (1 + GG% + BI%)
   const ciMultiplier = toDecimal(1).plus(toDecimal(ciPercent).dividedBy(100));
   const contingencyMultiplier = toDecimal(1).plus(toDecimal(contingencyPercent).dividedBy(100));
   const marginMultiplier = toDecimal(1).plus(
     toDecimal(ggPercent).plus(toDecimal(biPercent)).dividedBy(100)
   );
 
-  const unitPriceDec = toDecimal(unitCost)
+  const unitPriceDec = toDecimal(saleUnitCost)
     .times(ciMultiplier)
     .times(contingencyMultiplier)
     .times(marginMultiplier);
@@ -92,6 +108,7 @@ export function calculateLineItemTotals(
 export interface PricingLadderInput extends PricingFactors {
   directCostTotal: number;
   materialCostTotal?: number;
+  grossMaterialCostTotal?: number;
   laborCostTotal?: number;
   laborHoursTotal?: number;
   machineryCostTotal?: number;
@@ -102,6 +119,7 @@ export interface PricingLadderInput extends PricingFactors {
   aeatDwellingOverTwoYears?: boolean;
   activeScenario?: FinancialScenarioId;
   laborOnlyMode?: boolean;
+  materialDiscountPolicy?: MaterialDiscountPolicy;
 }
 
 function clampPercentage(value: number | undefined, fallback: number, max?: number): number {
@@ -133,23 +151,45 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
   const vatType: VatRegimeType = input.vatType ?? 'general_21';
   const clientSupplied = Boolean(input.clientSuppliedMaterials);
   const laborOnlyMode = Boolean(input.laborOnlyMode);
+  const materialDiscountPolicy: MaterialDiscountPolicy =
+    input.materialDiscountPolicy ?? 'retain_discount_on_pvp';
   const isNaturalPersonOrCommunity = input.aeatIsNaturalPersonOrCommunity ?? true;
   const isDwellingOverTwoYears = input.aeatDwellingOverTwoYears ?? true;
 
-  // CI amount: CD * CI%
-  const ciAmount = percentageOf(cd, ciPct);
-  // Execution cost: CD + CI
-  const executionCost = roundMoney(toDecimal(cd).plus(toDecimal(ciAmount)));
-  // Contingency amount: (CD + CI) * effectiveContingencyPct%
+  const grossMatCost = laborOnlyMode
+    ? 0
+    : input.grossMaterialCostTotal !== undefined
+      ? Math.max(matCost, roundMoney(input.grossMaterialCostTotal))
+      : matCost;
+  const materialDiscountSavings = laborOnlyMode
+    ? 0
+    : Math.max(0, roundMoney(toDecimal(grossMatCost).minus(toDecimal(matCost))));
+  const averageMaterialDiscountPct =
+    grossMatCost > 0 && materialDiscountSavings > 0
+      ? roundMoney(
+          toDecimal(materialDiscountSavings).dividedBy(toDecimal(grossMatCost)).times(100)
+        )
+      : 0;
+
+  const saleDirectCost =
+    materialDiscountPolicy === 'retain_discount_on_pvp' && !laborOnlyMode
+      ? roundMoney(toDecimal(cd).plus(toDecimal(materialDiscountSavings)))
+      : cd;
+
+  // CI amount: saleDirectCost * CI%
+  const ciAmount = percentageOf(saleDirectCost, ciPct);
+  // Execution cost (on sale base): saleDirectCost + CI
+  const executionCost = roundMoney(toDecimal(saleDirectCost).plus(toDecimal(ciAmount)));
+  // Contingency amount: (saleDirectCost + CI) * effectiveContingencyPct%
   const contingencyAmount =
     effectiveContingencyPct > 0 ? percentageOf(executionCost, effectiveContingencyPct) : 0;
   const executionCostWithContingency = roundMoney(
     toDecimal(executionCost).plus(toDecimal(contingencyAmount))
   );
 
-  // GG amount: (CD + CI + Imprevistos) * GG%
+  // GG amount: (saleDirectCost + CI + Imprevistos) * GG%
   const ggAmount = percentageOf(executionCostWithContingency, ggPct);
-  // BI amount: (CD + CI + Imprevistos) * BI%
+  // BI amount: (saleDirectCost + CI + Imprevistos) * BI%
   const biAmount = percentageOf(executionCostWithContingency, biPct);
 
   // Gross sale subtotal before commercial discount
@@ -170,7 +210,7 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
   const vatAmount = percentageOf(netTaxBase, vatPercentage);
   const totalWithTax = roundMoney(toDecimal(netTaxBase).plus(toDecimal(vatAmount)));
 
-  // Margin & profitability metrics
+  // Margin & profitability metrics evaluated against REAL net acquisition cost (cd)
   const grossMarginAmount = roundMoney(toDecimal(netTaxBase).minus(toDecimal(cd)));
   const grossMarginOnSalePercentage =
     netTaxBase > 0
@@ -192,7 +232,7 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
     ? roundMoney(toDecimal(netProfitAmount).dividedBy(companyCost).times(100))
     : 0;
 
-  // Material cost ratio & AEAT eligibility evaluation
+  // Material cost ratio & AEAT eligibility evaluation (on real net acquisition material cost)
   const effectiveMatCost = clientSupplied ? 0 : matCost;
   const materialCostRatio = ratioOf(effectiveMatCost, netTaxBase);
   const aeatCheck = checkAeatReducedVatEligibility({
@@ -240,6 +280,11 @@ export function calculatePricingLadder(input: PricingLadderInput): FinancialLadd
     executionCostWithContingency,
     activeScenario,
     laborOnlyMode,
+    materialDiscountPolicy,
+    grossMaterialCostTotal: grossMatCost,
+    materialDiscountSavings,
+    averageMaterialDiscountPct,
+    saleDirectCost,
   };
 }
 
@@ -252,28 +297,35 @@ export interface ChapterCostBreakdown {
   discipline: Discipline;
   itemCount: number;
   materialCost: number;
+  grossMaterialCost: number;
+  materialDiscountSavings: number;
   laborCost: number;
   laborHours: number;
   machineryCost: number;
   directCost: number;
+  saleDirectCost: number;
 }
 
 export interface EstimateCostBreakdown {
   chapters: ChapterCostBreakdown[];
   directCostTotal: number;
+  saleDirectCostTotal: number;
   materialCostTotal: number;
+  grossMaterialCostTotal: number;
+  materialDiscountSavings: number;
   laborCostTotal: number;
   laborHoursTotal: number;
   machineryCostTotal: number;
 }
 
 /**
- * Extracts exact direct cost breakdown (materials, labor + hours, machinery/other)
+ * Extracts exact direct cost breakdown (materials net & PVP, labor + hours, machinery/other)
  * per chapter and globally from the estimate chapters.
  */
 export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostBreakdown {
   const chapterBreakdowns: ChapterCostBreakdown[] = chapters.map((chap) => {
     let matSum = toDecimal(0);
+    let grossMatSum = toDecimal(0);
     let labSum = toDecimal(0);
     let labHoursSum = toDecimal(0);
     let machSum = toDecimal(0);
@@ -283,6 +335,7 @@ export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostB
 
       if (item.components.length > 0) {
         let itemMatUnit = toDecimal(0);
+        let itemGrossMatUnit = toDecimal(0);
         let itemLabUnit = toDecimal(0);
         let itemLabHoursUnit = toDecimal(0);
         let itemMachUnit = toDecimal(0);
@@ -293,6 +346,11 @@ export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostB
 
           if (comp.kind === 'material') {
             itemMatUnit = itemMatUnit.plus(compCostUnit);
+            const grossUnitRate =
+              comp.listPrice !== undefined && comp.listPrice > comp.unitCost
+                ? toDecimal(comp.listPrice)
+                : toDecimal(comp.unitCost);
+            itemGrossMatUnit = itemGrossMatUnit.plus(yieldDec.times(grossUnitRate));
           } else if (comp.kind === 'labor') {
             itemLabUnit = itemLabUnit.plus(compCostUnit);
             itemLabHoursUnit = itemLabHoursUnit.plus(yieldDec);
@@ -302,11 +360,13 @@ export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostB
         }
 
         const itemMat = roundMoney(itemMatUnit.times(qtyDec));
+        const itemGrossMat = roundMoney(itemGrossMatUnit.times(qtyDec));
         const itemLab = roundMoney(itemLabUnit.times(qtyDec));
         const itemMach = roundMoney(itemMachUnit.times(qtyDec));
         const itemLabHours = toDecimal(itemLabHoursUnit.times(qtyDec)).toDecimalPlaces(2);
 
         matSum = matSum.plus(itemMat);
+        grossMatSum = grossMatSum.plus(itemGrossMat);
         labSum = labSum.plus(itemLab);
         machSum = machSum.plus(itemMach);
         labHoursSum = labHoursSum.plus(itemLabHours);
@@ -316,10 +376,16 @@ export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostB
     }
 
     const materialCost = roundMoney(matSum);
+    const grossMaterialCost = Math.max(materialCost, roundMoney(grossMatSum));
+    const materialDiscountSavings = Math.max(
+      0,
+      roundMoney(toDecimal(grossMaterialCost).minus(toDecimal(materialCost)))
+    );
     const laborCost = roundMoney(labSum);
     const machineryCost = roundMoney(machSum);
     const laborHours = roundMoney(labHoursSum);
     const directCost = sumMoney(materialCost, laborCost, machineryCost);
+    const saleDirectCost = sumMoney(grossMaterialCost, laborCost, machineryCost);
 
     return {
       chapterId: chap.id,
@@ -328,23 +394,35 @@ export function extractEstimateCostBreakdown(chapters: Chapter[]): EstimateCostB
       discipline: chap.discipline,
       itemCount: chap.items.length,
       materialCost,
+      grossMaterialCost,
+      materialDiscountSavings,
       laborCost,
       laborHours,
       machineryCost,
       directCost,
+      saleDirectCost,
     };
   });
 
   const materialCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.materialCost));
+  const grossMaterialCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.grossMaterialCost));
+  const materialDiscountSavings = Math.max(
+    0,
+    roundMoney(toDecimal(grossMaterialCostTotal).minus(toDecimal(materialCostTotal)))
+  );
   const laborCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.laborCost));
   const laborHoursTotal = sumMoney(...chapterBreakdowns.map((c) => c.laborHours));
   const machineryCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.machineryCost));
   const directCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.directCost));
+  const saleDirectCostTotal = sumMoney(...chapterBreakdowns.map((c) => c.saleDirectCost));
 
   return {
     chapters: chapterBreakdowns,
     directCostTotal,
+    saleDirectCostTotal,
     materialCostTotal,
+    grossMaterialCostTotal,
+    materialDiscountSavings,
     laborCostTotal,
     laborHoursTotal,
     machineryCostTotal,
@@ -371,24 +449,39 @@ export function calculateChapterProfitability(
   const breakdown = extractEstimateCostBreakdown(chapters);
   if (breakdown.chapters.length === 0) return [];
 
-  const totalDirect = toDecimal(breakdown.directCostTotal);
+  const policy: MaterialDiscountPolicy =
+    financials.materialDiscountPolicy ?? 'retain_discount_on_pvp';
+  const useSaleDirect = policy === 'retain_discount_on_pvp' && !financials.laborOnlyMode;
+
+  const totalAllocationWeight = toDecimal(
+    useSaleDirect ? breakdown.saleDirectCostTotal : breakdown.directCostTotal
+  );
   const totalNetBase = roundMoney(financials.netTaxBase);
   const totalNetBaseDec = toDecimal(totalNetBase);
 
   const allocatedBases = breakdown.chapters.map((ch) => {
-    if (totalDirect.isZero() || totalNetBaseDec.isZero()) return 0;
-    return roundMoney(totalNetBaseDec.times(toDecimal(ch.directCost)).dividedBy(totalDirect));
+    const chWeight = useSaleDirect ? ch.saleDirectCost : ch.directCost;
+    if (totalAllocationWeight.isZero() || totalNetBaseDec.isZero()) return 0;
+    return roundMoney(
+      totalNetBaseDec.times(toDecimal(chWeight)).dividedBy(totalAllocationWeight)
+    );
   });
 
-  // Reconcile any penny rounding difference onto the chapter with the largest direct cost
-  if (totalDirect.greaterThan(0) && totalNetBaseDec.greaterThan(0)) {
+  // Reconcile any penny rounding difference onto the chapter with the largest allocation weight
+  if (totalAllocationWeight.greaterThan(0) && totalNetBaseDec.greaterThan(0)) {
     const sumAllocated = sumMoney(...allocatedBases);
     const residual = roundMoney(totalNetBaseDec.minus(toDecimal(sumAllocated)));
 
     if (residual !== 0) {
       let maxIdx = 0;
       for (let i = 1; i < breakdown.chapters.length; i++) {
-        if (breakdown.chapters[i].directCost > breakdown.chapters[maxIdx].directCost) {
+        const wI = useSaleDirect
+          ? breakdown.chapters[i].saleDirectCost
+          : breakdown.chapters[i].directCost;
+        const wMax = useSaleDirect
+          ? breakdown.chapters[maxIdx].saleDirectCost
+          : breakdown.chapters[maxIdx].directCost;
+        if (wI > wMax) {
           maxIdx = i;
         }
       }
@@ -462,6 +555,10 @@ export function recalculateEstimateFinancials(
     overrides.clientSuppliedMaterials ?? estimate.financials.clientSuppliedMaterials;
   const laborOnlyMode =
     overrides.laborOnlyMode ?? Boolean(estimate.financials.laborOnlyMode);
+  const materialDiscountPolicy: MaterialDiscountPolicy =
+    overrides.materialDiscountPolicy ??
+    estimate.financials.materialDiscountPolicy ??
+    'retain_discount_on_pvp';
   const aeatIsNaturalPersonOrCommunity =
     overrides.aeatIsNaturalPersonOrCommunity ??
     estimate.financials.aeatIsNaturalPersonOrCommunity ??
@@ -497,6 +594,7 @@ export function recalculateEstimateFinancials(
         contingencyPct: effectiveContingencyPct,
         overheadPercentage: ggPct,
         industrialProfitPercentage: biPct,
+        materialDiscountPolicy,
       });
 
       return {
@@ -524,6 +622,7 @@ export function recalculateEstimateFinancials(
   const updatedFinancials = calculatePricingLadder({
     directCostTotal: breakdown.directCostTotal,
     materialCostTotal: breakdown.materialCostTotal,
+    grossMaterialCostTotal: breakdown.grossMaterialCostTotal,
     laborCostTotal: breakdown.laborCostTotal,
     laborHoursTotal: breakdown.laborHoursTotal,
     machineryCostTotal: breakdown.machineryCostTotal,
@@ -531,6 +630,7 @@ export function recalculateEstimateFinancials(
     contingencyPct,
     activeScenario,
     laborOnlyMode,
+    materialDiscountPolicy,
     overheadPercentage: ggPct,
     industrialProfitPercentage: biPct,
     commercialDiscountPercentage: commercialDiscountPct,
@@ -579,6 +679,7 @@ export function calculateFinancialScenarios(
   const commonInput: PricingLadderInput = {
     directCostTotal: breakdown.directCostTotal,
     materialCostTotal: breakdown.materialCostTotal,
+    grossMaterialCostTotal: breakdown.grossMaterialCostTotal,
     laborCostTotal: breakdown.laborCostTotal,
     laborHoursTotal: breakdown.laborHoursTotal,
     machineryCostTotal: breakdown.machineryCostTotal,
@@ -589,6 +690,8 @@ export function calculateFinancialScenarios(
     vatType: estimate.financials.vatType,
     clientSuppliedMaterials: estimate.financials.clientSuppliedMaterials,
     laborOnlyMode: Boolean(estimate.financials.laborOnlyMode),
+    materialDiscountPolicy:
+      estimate.financials.materialDiscountPolicy ?? 'retain_discount_on_pvp',
     aeatIsNaturalPersonOrCommunity:
       estimate.financials.aeatIsNaturalPersonOrCommunity ?? true,
     aeatDwellingOverTwoYears: estimate.financials.aeatDwellingOverTwoYears ?? true,

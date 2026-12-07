@@ -11,6 +11,7 @@ import type {
   InstallerAgent,
   LegalTerms,
   LineItem,
+  MaterialDiscountPolicy,
   MechanismGama,
   ProjectInfo,
   VatRegimeType,
@@ -279,6 +280,7 @@ export interface InternalStudyComponentRow {
   totalQuantityInEstimate: number;
   supplierPvpPrice: number | null;
   supplierDiscountPercent: number | null;
+  priceSourceLabel?: string | null;
   unitNetCost: number;
   unitTotalCostInLine: number;
   totalLineCost: number;
@@ -667,7 +669,10 @@ export interface EstimateSaleAllocation {
   chapterSubtotals: Map<string, number>;
 }
 
-function computeItemExactDirectCost(item: LineItem): number {
+function computeItemExactDirectCost(
+  item: LineItem,
+  useSaleListPriceForMaterials = false
+): number {
   const qtyDec = toDecimal(item.quantity);
   if (item.components.length > 0) {
     let itemMatUnit = toDecimal(0);
@@ -675,7 +680,14 @@ function computeItemExactDirectCost(item: LineItem): number {
     let itemMachUnit = toDecimal(0);
 
     for (const comp of item.components) {
-      const compCostUnit = toDecimal(comp.yieldQuantity).times(toDecimal(comp.unitCost));
+      const effectiveRate =
+        useSaleListPriceForMaterials &&
+        comp.kind === 'material' &&
+        comp.listPrice !== undefined &&
+        comp.listPrice > comp.unitCost
+          ? comp.listPrice
+          : comp.unitCost;
+      const compCostUnit = toDecimal(comp.yieldQuantity).times(toDecimal(effectiveRate));
       if (comp.kind === 'material') {
         itemMatUnit = itemMatUnit.plus(compCostUnit);
       } else if (comp.kind === 'labor') {
@@ -767,16 +779,21 @@ export function allocateEstimateSalePrices(
   const activeScenario: FinancialScenarioId =
     effectiveEstimate.financials.activeScenario ??
     (contingencyPct > 0 ? 'with_contingency' : 'base');
+  const laborOnlyMode = Boolean(effectiveEstimate.financials.laborOnlyMode);
+  const materialDiscountPolicy: MaterialDiscountPolicy =
+    effectiveEstimate.financials.materialDiscountPolicy ?? 'retain_discount_on_pvp';
   const liveFinancials = calculatePricingLadder({
     directCostTotal: costBreakdown.directCostTotal,
     materialCostTotal: costBreakdown.materialCostTotal,
+    grossMaterialCostTotal: costBreakdown.grossMaterialCostTotal,
     laborCostTotal: costBreakdown.laborCostTotal,
     laborHoursTotal: costBreakdown.laborHoursTotal,
     machineryCostTotal: costBreakdown.machineryCostTotal,
     indirectCostPercentage: effectiveEstimate.financials.indirectCostPercentage,
     contingencyPct,
     activeScenario,
-    laborOnlyMode: Boolean(effectiveEstimate.financials.laborOnlyMode),
+    laborOnlyMode,
+    materialDiscountPolicy,
     overheadPercentage: effectiveEstimate.financials.overheadPercentage,
     industrialProfitPercentage: effectiveEstimate.financials.industrialProfitPercentage,
     commercialDiscountPercentage:
@@ -793,22 +810,30 @@ export function allocateEstimateSalePrices(
     liveFinancials.grossSaleSubtotal ?? liveFinancials.netTaxBase
   );
   const grossSaleDec = toDecimal(grossSaleSubtotal);
-  const totalDirectDec = toDecimal(costBreakdown.directCostTotal);
+  const useSaleDirect = materialDiscountPolicy === 'retain_discount_on_pvp' && !laborOnlyMode;
+  const totalWeightDec = toDecimal(
+    useSaleDirect ? costBreakdown.saleDirectCostTotal : costBreakdown.directCostTotal
+  );
 
   const flatItems: AllocatedLineItem[] = [];
+  const itemWeights: number[] = [];
   for (const chap of estimate.chapters) {
     for (const item of chap.items) {
-      const directCost = computeItemExactDirectCost(item);
+      const directCost = computeItemExactDirectCost(item, false);
+      const saleWeight = useSaleDirect
+        ? computeItemExactDirectCost(item, true)
+        : directCost;
       const unitDirectCost =
         item.quantity > 0
           ? roundMoney(toDecimal(directCost).dividedBy(toDecimal(item.quantity)))
           : roundMoney(item.unitCost);
 
       const totalSalePrice =
-        totalDirectDec.greaterThan(0) && grossSaleDec.greaterThan(0)
-          ? roundMoney(grossSaleDec.times(toDecimal(directCost)).dividedBy(totalDirectDec))
+        totalWeightDec.greaterThan(0) && grossSaleDec.greaterThan(0)
+          ? roundMoney(grossSaleDec.times(toDecimal(saleWeight)).dividedBy(totalWeightDec))
           : 0;
 
+      itemWeights.push(saleWeight);
       flatItems.push({
         chapterId: chap.id,
         chapterCode: chap.code,
@@ -825,7 +850,7 @@ export function allocateEstimateSalePrices(
   }
 
   // Reconcile any penny rounding residual so sum(totalSalePrice) === grossSaleSubtotal
-  if (flatItems.length > 0 && totalDirectDec.greaterThan(0) && grossSaleDec.greaterThan(0)) {
+  if (flatItems.length > 0 && totalWeightDec.greaterThan(0) && grossSaleDec.greaterThan(0)) {
     const sumAllocated = sumMoney(...flatItems.map((it) => it.totalSalePrice));
     const residual = roundMoney(grossSaleDec.minus(toDecimal(sumAllocated)));
 
@@ -834,10 +859,10 @@ export function allocateEstimateSalePrices(
       let foundUnitOne = false;
       for (let i = 0; i < flatItems.length; i++) {
         const isUnitOne = toDecimal(flatItems[i].item.quantity).equals(1);
-        if (isUnitOne && (!foundUnitOne || flatItems[i].directCost > flatItems[targetIdx].directCost)) {
+        if (isUnitOne && (!foundUnitOne || itemWeights[i] > itemWeights[targetIdx])) {
           targetIdx = i;
           foundUnitOne = true;
-        } else if (!foundUnitOne && flatItems[i].directCost > flatItems[targetIdx].directCost) {
+        } else if (!foundUnitOne && itemWeights[i] > itemWeights[targetIdx]) {
           targetIdx = i;
         }
       }
@@ -1113,6 +1138,10 @@ export function buildInternalStudyPdfData(
   const scenarioInfo = resolveScenarioMeta(allocation.liveFinancials);
   const scenarioComparison = calculateFinancialScenarios(effectiveEstimate);
   const overrides = adminSettings?.materialOverrides ?? [];
+  const supplierNameById = new Map(
+    (adminSettings?.suppliers ?? []).map((s) => [s.id, s.name])
+  );
+  const activeSelections = adminSettings?.activeSupplierSelections ?? {};
 
   const chapterProfitability = calculateChapterProfitability(
     estimate.chapters,
@@ -1140,8 +1169,12 @@ export function buildInternalStudyPdfData(
       const qtyDec = toDecimal(item.quantity);
 
       const components: InternalStudyComponentRow[] = item.components.map((comp) => {
+        const hasCompDiscount =
+          comp.kind === 'material' &&
+          comp.listPrice !== undefined &&
+          ((comp.discountPct ?? 0) > 0 || comp.listPrice > comp.unitCost);
         const override =
-          comp.kind === 'material'
+          comp.kind === 'material' && !hasCompDiscount
             ? findMaterialOverride(comp.resourceId, comp.resourceName, overrides)
             : undefined;
         const unitTotalInLine = roundMoney(
@@ -1153,6 +1186,24 @@ export function buildInternalStudyPdfData(
           .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
           .toNumber();
 
+        let supplierPvpPrice: number | null = null;
+        let supplierDiscountPercent: number | null = null;
+        let priceSourceLabel: string | null = null;
+
+        if (hasCompDiscount && comp.listPrice !== undefined) {
+          supplierPvpPrice = roundMoney(comp.listPrice);
+          supplierDiscountPercent = roundMoney(comp.discountPct ?? 0);
+          priceSourceLabel = comp.priceSource || 'Base Mercado';
+        } else if (override) {
+          supplierPvpPrice = roundMoney(override.pvpPrice);
+          supplierDiscountPercent = roundMoney(override.discountPercent);
+          const selSupId = activeSelections[comp.resourceId];
+          priceSourceLabel =
+            selSupId && selSupId !== 'base'
+              ? supplierNameById.get(selSupId) || 'Base Mercado'
+              : 'Base Mercado';
+        }
+
         return {
           id: comp.id,
           resourceId: comp.resourceId,
@@ -1161,8 +1212,9 @@ export function buildInternalStudyPdfData(
           unit: comp.unit,
           yieldQuantity: comp.yieldQuantity,
           totalQuantityInEstimate: totalQty,
-          supplierPvpPrice: override ? roundMoney(override.pvpPrice) : null,
-          supplierDiscountPercent: override ? roundMoney(override.discountPercent) : null,
+          supplierPvpPrice,
+          supplierDiscountPercent,
+          priceSourceLabel,
           unitNetCost: roundMoney(comp.unitCost),
           unitTotalCostInLine: unitTotalInLine,
           totalLineCost,

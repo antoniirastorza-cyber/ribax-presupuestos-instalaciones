@@ -415,33 +415,121 @@ function drawVectorFloorPlan2D(
     }
   }
 
-  // 4. Etiquetas limpias de estancias sobre píldora blanca legible
+  // 4. Etiquetas limpias de estancias sobre píldora blanca legible (esquivando marcadores LUZ/MEP)
+  const roomPillBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   for (const room of plan.rooms) {
     if (!isFiniteNum(room.centroid.x) || !isFiniteNum(room.centroid.y)) continue;
-    const cx = toPdfX(room.centroid.x);
-    const cy = toPdfY(room.centroid.y);
+    const baseCx = toPdfX(room.centroid.x);
+    const baseCy = toPdfY(room.centroid.y);
     const ftTag = room.hasFalseCeiling ? ' [FT]' : '';
     const titleStr = s(`${room.name}${ftTag}`);
     const areaStr = s(`${formatNumberEs(room.areaM2)} m²`);
-    const pillW = Math.max(16, Math.min(38, titleStr.length * 1.45 + 4));
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.4);
+    const titleW = doc.getTextWidth(titleStr);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.6);
+    const areaW = doc.getTextWidth(areaStr);
+    const pillW = Math.max(16, Math.min(40, Math.max(titleW, areaW) + 5));
+    const pillH = 6.8;
+
+    let roomMinX = Infinity;
+    let roomMaxX = -Infinity;
+    let roomMinY = Infinity;
+    let roomMaxY = -Infinity;
+    for (const pt of room.polygon) {
+      if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+      roomMinX = Math.min(roomMinX, toPdfX(pt.x));
+      roomMaxX = Math.max(roomMaxX, toPdfX(pt.x));
+      roomMinY = Math.min(roomMinY, toPdfY(pt.y));
+      roomMaxY = Math.max(roomMaxY, toPdfY(pt.y));
+    }
+
+    const candidates: Array<[number, number]> = [
+      [0, 0],
+      [0, -8.5],
+      [0, 8.5],
+      [0, -13],
+      [0, 13],
+      [-10, -7],
+      [10, -7],
+      [-10, 7],
+      [10, 7],
+    ];
+
+    const scoreCandidate = (candX: number, candY: number): number => {
+      const halfW = pillW / 2;
+      const halfH = pillH / 2;
+      let minDist = Infinity;
+      for (const mk of plan.mepMarkers) {
+        if (!isFiniteNum(mk.x) || !isFiniteNum(mk.y)) continue;
+        const mx = toPdfX(mk.x);
+        const my = toPdfY(mk.y);
+        const dx = Math.max(0, Math.abs(mx - candX) - (halfW + 3.2));
+        const dy = Math.max(0, Math.abs(my - candY) - (halfH + 3.2));
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) minDist = dist;
+      }
+      return minDist;
+    };
+
+    const centroidScore = scoreCandidate(baseCx, baseCy);
+    let bestCx = baseCx;
+    let bestCy = baseCy;
+
+    if (centroidScore < 0.8) {
+      let bestScore = centroidScore;
+      for (const [dx, dy] of candidates.slice(1)) {
+        const minAllowedX = roomMinX + pillW / 2 + 1.5;
+        const maxAllowedX = roomMaxX - pillW / 2 - 1.5;
+        const minAllowedY = roomMinY + pillH / 2 + 1.5;
+        const maxAllowedY = roomMaxY - pillH / 2 - 1.5;
+        const candX =
+          minAllowedX <= maxAllowedX
+            ? Math.max(minAllowedX, Math.min(maxAllowedX, baseCx + dx))
+            : baseCx;
+        const candY =
+          minAllowedY <= maxAllowedY
+            ? Math.max(minAllowedY, Math.min(maxAllowedY, baseCy + dy))
+            : baseCy;
+        const sc = scoreCandidate(candX, candY);
+        if (sc > bestScore + 0.1) {
+          bestScore = sc;
+          bestCx = candX;
+          bestCy = candY;
+        }
+      }
+    }
+
+    roomPillBoxes.push({
+      x1: bestCx - pillW / 2,
+      y1: bestCy - pillH / 2,
+      x2: bestCx + pillW / 2,
+      y2: bestCy + pillH / 2,
+    });
 
     doc.setFillColor(255, 255, 255);
     doc.setDrawColor(...COLORS.border);
     doc.setLineWidth(0.15);
-    doc.roundedRect(cx - pillW / 2, cy - 3.6, pillW, 6.8, 0.8, 0.8, 'FD');
+    doc.roundedRect(bestCx - pillW / 2, bestCy - pillH / 2, pillW, pillH, 0.8, 0.8, 'FD');
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.6);
+    doc.setFontSize(6.4);
     doc.setTextColor(...COLORS.navy);
-    doc.text(titleStr, cx, cy - 0.6, { align: 'center' });
+    doc.text(titleStr, bestCx, bestCy - 0.6, { align: 'center' });
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(5.8);
+    doc.setFontSize(5.6);
     doc.setTextColor(...COLORS.muted);
-    doc.text(areaStr, cx, cy + 2.3, { align: 'center' });
+    doc.text(areaStr, bestCx, bestCy + 2.3, { align: 'center' });
   }
 
-  // 5. Marcadores MEP con separación anti-solape de códigos
-  const placedLabels: Array<{ x: number; y: number }> = [];
+  // 5. Marcadores MEP con separación anti-solape de códigos y de píldoras de estancia
+  const placedLabels: Array<{ x1: number; y1: number; x2: number; y2: number }> = [
+    ...roomPillBoxes,
+  ];
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(4.7);
   for (const mk of plan.mepMarkers) {
     if (!isFiniteNum(mk.x) || !isFiniteNum(mk.y)) continue;
     const mx = toPdfX(mk.x);
@@ -452,16 +540,45 @@ function drawVectorFloorPlan2D(
     doc.setLineWidth(0.32);
     doc.circle(mx, my, 1.55, 'FD');
 
-    const closeAbove = placedLabels.some(
-      (p) => Math.abs(p.x - mx) < 7.5 && Math.abs(p.y - (my - 2.3)) < 3.4
-    );
-    const labelY = closeAbove ? my + 3.4 : my - 2.2;
-    placedLabels.push({ x: mx, y: labelY });
+    const codeTxt = s(mk.shortCode);
+    const codeW = Math.max(4, doc.getTextWidth(codeTxt) + 1.2);
+    const labelOffsets: Array<[number, number]> = [
+      [0, -2.2],
+      [0, 3.5],
+      [-5.2, -2.2],
+      [5.2, -2.2],
+    ];
+    let chosenX = mx;
+    let chosenY = my - 2.2;
+    for (const [dx, dy] of labelOffsets) {
+      const lx = mx + dx;
+      const ly = my + dy;
+      const box = {
+        x1: lx - codeW / 2,
+        y1: ly - 2.2,
+        x2: lx + codeW / 2,
+        y2: ly + 0.6,
+      };
+      const overlaps = placedLabels.some(
+        (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2)
+      );
+      if (!overlaps) {
+        chosenX = lx;
+        chosenY = ly;
+        break;
+      }
+    }
+    placedLabels.push({
+      x1: chosenX - codeW / 2,
+      y1: chosenY - 2.2,
+      x2: chosenX + codeW / 2,
+      y2: chosenY + 0.6,
+    });
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(4.7);
     doc.setTextColor(...color);
-    doc.text(s(mk.shortCode), mx, labelY, { align: 'center' });
+    doc.text(codeTxt, chosenX, chosenY, { align: 'center' });
   }
 
   // 6. Leyenda compacta inferior
@@ -683,12 +800,12 @@ function drawVectorWallElevationCard(
     }
   }
 
-  // Marcadores numerados (#1..#N) y cotas X con separación inteligente anti-solape
-  let lastLabelX = -999;
+  // Marcadores numerados (#1..#N) y cotas X con separación 2D anti-solape y recorte bajo techo
+  const placedLabelBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   let lastDimX = -999;
-  let tierIdx = 0;
 
-  sortedItems.forEach((item, idx) => {
+  // Primer pase: dibujar rectángulos y anotar colisiones de marcadores en 2D
+  sortedItems.forEach((item) => {
     if (!isFiniteNum(item.xFromLeftCm) || !isFiniteNum(item.heightFromFloorCm)) {
       return;
     }
@@ -699,23 +816,108 @@ function drawVectorWallElevationCard(
     doc.setDrawColor(...color);
     doc.setLineWidth(0.35);
     doc.rect(ix - 1.5, iy - 1.3, 3.0, 2.6, 'FD');
+  });
 
-    if (ix - lastLabelX < 15) {
-      tierIdx = (tierIdx + 1) % 3;
-    } else {
-      tierIdx = 0;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(4.6);
+
+  sortedItems.forEach((item, idx) => {
+    if (!isFiniteNum(item.xFromLeftCm) || !isFiniteNum(item.heightFromFloorCm)) {
+      return;
     }
-    lastLabelX = ix;
+    const ix = toWallX(item.xFromLeftCm);
+    const iy = toWallY(item.heightFromFloorCm);
+    const color = TRADE_MARKER_COLORS[item.trade] ?? COLORS.navy;
 
-    const codeBase = item.diameterMm
-      ? `#${idx + 1} ${item.shortCode}Ø${item.diameterMm}`
-      : `#${idx + 1} ${item.shortCode}`;
-    const labelOffsetY = tierIdx === 0 ? -2.2 : tierIdx === 1 ? -4.7 : 3.9;
+    const fullLabel = s(
+      item.diameterMm
+        ? `#${idx + 1} ${item.shortCode}Ø${item.diameterMm}`
+        : `#${idx + 1} ${item.shortCode}`
+    );
+    const compactLabel = s(`#${idx + 1}`);
+    const isNearCeiling = iy - originTopY < 5.8;
 
+    const candidateOffsets: Array<[number, number]> = isNearCeiling
+      ? [
+          [0, 4.1],
+          [0, 6.7],
+          [-6.5, 4.1],
+          [6.5, 4.1],
+          [0, 9.2],
+          [-11, 6.7],
+          [11, 6.7],
+        ]
+      : [
+          [0, -2.2],
+          [0, -4.8],
+          [0, 4.1],
+          [0, 6.7],
+          [-6.5, -2.2],
+          [6.5, -2.2],
+          [-6.5, 4.1],
+          [6.5, 4.1],
+        ];
+
+    const tryPlaceLabel = (
+      txt: string
+    ): { lx: number; ly: number; box: { x1: number; y1: number; x2: number; y2: number } } | null => {
+      const txtW = Math.max(3.5, doc.getTextWidth(txt) + 1.0);
+      const halfW = txtW / 2;
+      const minCenterX = originX + halfW + 0.8;
+      const maxCenterX = originX + scaledW - halfW - 0.8;
+      const minBaselineY = originTopY + 3.4;
+      const maxBaselineY = originTopY + scaledH - 1.2;
+
+      for (const [dx, dy] of candidateOffsets) {
+        const lx =
+          minCenterX <= maxCenterX
+            ? Math.max(minCenterX, Math.min(maxCenterX, ix + dx))
+            : ix;
+        const ly = Math.max(minBaselineY, Math.min(maxBaselineY, iy + dy));
+        const box = {
+          x1: lx - halfW,
+          y1: ly - 2.3,
+          x2: lx + halfW,
+          y2: ly + 0.5,
+        };
+        const overlapsExisting = placedLabelBoxes.some(
+          (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2)
+        );
+        if (!overlapsExisting) {
+          return { lx, ly, box };
+        }
+      }
+      return null;
+    };
+
+    let chosenLabel = fullLabel;
+    let placed = tryPlaceLabel(fullLabel);
+    if (!placed) {
+      chosenLabel = compactLabel;
+      placed = tryPlaceLabel(compactLabel);
+    }
+    if (!placed) {
+      const txtW = Math.max(3.5, doc.getTextWidth(compactLabel) + 1.0);
+      const lx = Math.max(
+        originX + txtW / 2 + 0.8,
+        Math.min(originX + scaledW - txtW / 2 - 0.8, ix)
+      );
+      const ly = Math.max(
+        originTopY + 3.4,
+        Math.min(originTopY + scaledH - 1.2, isNearCeiling ? iy + 4.1 : iy - 2.2)
+      );
+      placed = {
+        lx,
+        ly,
+        box: { x1: lx - txtW / 2, y1: ly - 2.3, x2: lx + txtW / 2, y2: ly + 0.5 },
+      };
+    }
+
+    placedLabelBoxes.push(placed.box);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(4.7);
+    doc.setFontSize(4.6);
     doc.setTextColor(...color);
-    doc.text(s(codeBase), ix, iy + labelOffsetY, { align: 'center' });
+    doc.text(chosenLabel, placed.lx, placed.ly, { align: 'center' });
 
     // Cota X en regla inferior solo si hay separación >= 11 mm respecto a la anterior
     if (ix - lastDimX >= 11 && ix - originX >= 8 && originX + scaledW - ix >= 8) {
@@ -1547,10 +1749,45 @@ export function generateInternalStudyPdf(
 
   const fin = data.financials;
   const cd = data.costBreakdown;
+  const materialDiscountSavings = fin.materialDiscountSavings ?? 0;
+  const grossMaterialCostTotal = fin.grossMaterialCostTotal ?? cd.materialCostTotal;
+  const averageMaterialDiscountPct = fin.averageMaterialDiscountPct ?? 0;
+  const hasDiscountSavings = !data.isLaborOnlyMode && materialDiscountSavings > 0;
+  const isRetainedOnPvp =
+    (fin.materialDiscountPolicy ?? 'retain_discount_on_pvp') === 'retain_discount_on_pvp';
+  const showRetainedPvpBreakdown = hasDiscountSavings && isRetainedOnPvp;
 
   const ladderRows: RowInput[] = [
     ...(!data.isLaborOnlyMode || cd.materialCostTotal > 0
-      ? [['Materiales directos (coste neto adquisición)', moneyPdf(cd.materialCostTotal)] as RowInput]
+      ? hasDiscountSavings
+        ? [
+            [
+              'Materiales directos (valor PVP tarifa cliente)',
+              moneyPdf(grossMaterialCostTotal),
+            ] as RowInput,
+            [
+              {
+                content: s(
+                  `- Descuento comercial distribuidores / Base Mercado (${pctPdf(averageMaterialDiscountPct)} medio)`
+                ),
+                styles: { textColor: COLORS.emerald, fontStyle: 'bold' },
+              },
+              {
+                content: s(`-${moneyPdf(materialDiscountSavings)}`),
+                styles: { textColor: COLORS.emerald, fontStyle: 'bold', halign: 'right' },
+              },
+            ] as RowInput,
+            [
+              '= Materiales directos (coste neto real adquisición)',
+              moneyPdf(cd.materialCostTotal),
+            ] as RowInput,
+          ]
+        : [
+            [
+              'Materiales directos (coste neto adquisición)',
+              moneyPdf(cd.materialCostTotal),
+            ] as RowInput,
+          ]
       : []),
     [
       s(`Mano de obra directa (${formatNumberEs(cd.laborHoursTotal)} h totales)`),
@@ -1560,9 +1797,22 @@ export function generateInternalStudyPdf(
       ? [['Maquinaria, equipos y medios auxiliares', moneyPdf(cd.machineryCostTotal)] as RowInput]
       : []),
     [
-      { content: 'COSTE DIRECTO TOTAL (CD)', styles: { fontStyle: 'bold', fillColor: COLORS.lightBg } },
+      {
+        content: showRetainedPvpBreakdown
+          ? 'COSTE DIRECTO REAL DE ADQUISICIÓN (CD Real)'
+          : 'COSTE DIRECTO TOTAL (CD)',
+        styles: { fontStyle: 'bold', fillColor: COLORS.lightBg },
+      },
       { content: moneyPdf(fin.directCost), styles: { fontStyle: 'bold', fillColor: COLORS.lightBg, halign: 'right' } },
     ],
+    ...(showRetainedPvpBreakdown && fin.saleDirectCost !== undefined
+      ? [
+          [
+            s('Base CD oferta cliente (calculada sobre PVP tarifa)'),
+            moneyPdf(fin.saleDirectCost),
+          ] as RowInput,
+        ]
+      : []),
     [
       s(`+ Costes Indirectos de Obra (CI ${pctPdf(fin.indirectCostPercentage)})`),
       moneyPdf(fin.indirectCostAmount),
@@ -1598,7 +1848,12 @@ export function generateInternalStudyPdf(
         ]
       : []),
     [
-      { content: 'BASE IMPONIBLE DE VENTA', styles: { fontStyle: 'bold', fillColor: COLORS.primarySoft } },
+      {
+        content: showRetainedPvpBreakdown
+          ? 'BASE IMPONIBLE DE VENTA (calculada sobre PVP)'
+          : 'BASE IMPONIBLE DE VENTA',
+        styles: { fontStyle: 'bold', fillColor: COLORS.primarySoft },
+      },
       { content: moneyPdf(fin.netTaxBase), styles: { fontStyle: 'bold', fillColor: COLORS.primarySoft, halign: 'right' } },
     ],
     [s(`+ ${data.vatClause.shortLabel} (${fin.vatPercentage}%)`), moneyPdf(fin.vatAmount)],
@@ -1609,7 +1864,9 @@ export function generateInternalStudyPdf(
     [
       {
         content: s(
-          `MARGEN BRUTO REAL (Base - CD): ${pctPdf(fin.grossMarginOnSalePercentage)} s/venta · ${pctPdf(fin.grossMarginOnCostPercentage)} s/CD`
+          showRetainedPvpBreakdown
+            ? `MARGEN BRUTO REAL (Base - CD Real): ${pctPdf(fin.grossMarginOnSalePercentage)} s/venta · ${pctPdf(fin.grossMarginOnCostPercentage)} s/CD`
+            : `MARGEN BRUTO REAL (Base - CD): ${pctPdf(fin.grossMarginOnSalePercentage)} s/venta · ${pctPdf(fin.grossMarginOnCostPercentage)} s/CD`
         ),
         styles: { fontStyle: 'bold', fillColor: COLORS.emeraldSoft, textColor: COLORS.emerald },
       },
@@ -1621,7 +1878,9 @@ export function generateInternalStudyPdf(
     [
       {
         content: s(
-          `BENEFICIO NETO REAL (tras CI y GG): ${pctPdf(fin.netProfitOnSalePercentage)} s/venta · ${pctPdf(fin.netProfitOnCostPercentage)} s/coste empresa`
+          showRetainedPvpBreakdown
+            ? `BENEFICIO NETO REAL (BI + Ahorro Distribuidores): ${pctPdf(fin.netProfitOnSalePercentage)} s/venta · ${pctPdf(fin.netProfitOnCostPercentage)} s/coste empresa`
+            : `BENEFICIO NETO REAL (tras CI y GG): ${pctPdf(fin.netProfitOnSalePercentage)} s/venta · ${pctPdf(fin.netProfitOnCostPercentage)} s/coste empresa`
         ),
         styles: {
           fontStyle: 'bold',
@@ -1799,7 +2058,9 @@ export function generateInternalStudyPdf(
             c.kind === 'material' ? 'MAT' : c.kind === 'labor' ? 'MO' : 'MAQ';
           const pvpDtoLabel =
             c.supplierPvpPrice !== null
-              ? `${moneyPdf(c.supplierPvpPrice)} (-${pctPdf(c.supplierDiscountPercent ?? 0)})`
+              ? c.priceSourceLabel
+                ? `${c.priceSourceLabel} · ${moneyPdf(c.supplierPvpPrice)} (-${pctPdf(c.supplierDiscountPercent ?? 0)})`
+                : `${moneyPdf(c.supplierPvpPrice)} (-${pctPdf(c.supplierDiscountPercent ?? 0)})`
               : 'Tarifa base';
 
           return [
@@ -1822,10 +2083,10 @@ export function generateInternalStudyPdf(
             columnStyles: {
               0: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
               1: { cellWidth: 'auto' },
-              2: { cellWidth: 32, halign: 'right' },
-              3: { cellWidth: 28, halign: 'right' },
-              4: { cellWidth: 22, halign: 'right' },
-              5: { cellWidth: 22, halign: 'right', fontStyle: 'bold' },
+              2: { cellWidth: 29, halign: 'right' },
+              3: { cellWidth: 38, halign: 'right' },
+              4: { cellWidth: 21, halign: 'right' },
+              5: { cellWidth: 21, halign: 'right', fontStyle: 'bold' },
             },
           }) + 4;
       }

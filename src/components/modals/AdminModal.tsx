@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -24,7 +24,7 @@ import {
 } from '../../services/storage/admin-settings';
 import { DictationInput, DictationTextarea, NumericInput } from '../ui/SmartInputs';
 import { AdminCompaniesTab } from './admin/AdminCompaniesTab';
-import { AdminCatalogTab } from './admin/AdminCatalogTab';
+import { AdminCatalogTab, type CatalogApplySummary } from './admin/AdminCatalogTab';
 import { AdminAiSystemTab } from './admin/AdminAiSystemTab';
 import { AdminGlossaryTab } from './admin/AdminGlossaryTab';
 
@@ -50,7 +50,9 @@ interface AdminModalProps {
     companies: InstallerAgent[],
     defaultCompanyId: string | null
   ) => void;
-  onApplyCatalogToEstimate?: (updatedSettings: AdminSettings) => void;
+  onApplyCatalogToEstimate?: (
+    updatedSettings: AdminSettings
+  ) => CatalogApplySummary | void;
   onAiConfigUpdated?: () => void;
 }
 
@@ -86,6 +88,10 @@ export function AdminModal({
   );
   const [presetsList, setPresetsList] = useState<RoomPreset[]>([]);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const currentEstimateTermsRef = useRef(currentEstimate?.legalTerms);
+  useEffect(() => {
+    currentEstimateTermsRef.current = currentEstimate?.legalTerms;
+  }, [currentEstimate?.legalTerms]);
 
   // New preset form states
   const [showNewPresetForm, setShowNewPresetForm] = useState(false);
@@ -124,7 +130,7 @@ export function AdminModal({
       setHasPinConfigured(pinSet);
       setSettings(s);
       setLegalTerms(
-        currentEstimate?.legalTerms || s.legalTermsTemplate || DEFAULT_LEGAL_TERMS
+        currentEstimateTermsRef.current || s.legalTermsTemplate || DEFAULT_LEGAL_TERMS
       );
       setPresetsList(p);
     }
@@ -134,7 +140,7 @@ export function AdminModal({
     return () => {
       active = false;
     };
-  }, [isOpen, currentEstimate]);
+  }, [isOpen]);
 
   const handleVerifyOrSetupPin = async () => {
     setPinError(null);

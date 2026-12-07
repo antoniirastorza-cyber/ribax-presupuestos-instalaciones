@@ -544,10 +544,20 @@ export function AppShell() {
           });
         }}
         onApplyCatalogToEstimate={(updatedSettings) => {
-          handleUpdateEstimate(
-            (prev) => applyAdminCostsToEstimate(prev, updatedSettings).estimate
+          const previewRes = applyAdminCostsToEstimate(estimate, updatedSettings, {
+            restoreBaseCatalogPrices: true,
+          });
+          handleUpdateEstimate((prev) =>
+            applyAdminCostsToEstimate(prev, updatedSettings, {
+              restoreBaseCatalogPrices: true,
+            }).estimate
           );
           setAdminSettingsVersion((v) => v + 1);
+          return {
+            updatedCount: previewRes.updatedCount,
+            updatedComponentCount: previewRes.updatedComponentCount,
+            averageDiscountPct: previewRes.averageDiscountPct,
+          };
         }}
         onAiConfigUpdated={() => {
           setAdminSettingsVersion((v) => v + 1);

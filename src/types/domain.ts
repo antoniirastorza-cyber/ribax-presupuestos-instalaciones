@@ -98,8 +98,11 @@ export interface BreakdownComponent {
   kind: ResourceKind;
   unit: string;
   yieldQuantity: number; // Rendimiento por unidad de partida
-  unitCost: number; // Coste unitario de coste directo
+  unitCost: number; // Coste unitario de coste directo (neto adquisición)
   totalCost: number; // yieldQuantity * unitCost
+  listPrice?: number; // PVP tarifa sin descuento de distribuidor / Base Mercado
+  discountPct?: number; // % descuento comercial (0-95)
+  priceSource?: string; // Origen tarifa: 'Base Mercado', 'Saltoki', 'Sonepar', etc.
 }
 
 export interface LineItem {
@@ -172,6 +175,8 @@ export type VatRegimeType = 'general_21' | 'reducido_10' | 'isp_0';
 
 export type FinancialScenarioId = 'base' | 'with_contingency';
 
+export type MaterialDiscountPolicy = 'retain_discount_on_pvp' | 'pass_discount_to_client';
+
 export interface FinancialLadder {
   directCost: number; // Suma de costes directos (CD)
   indirectCostPercentage: number; // % CI (ej: 5%)
@@ -211,6 +216,12 @@ export interface FinancialLadder {
   executionCostWithContingency?: number; // CD + CI + Imprevistos
   activeScenario?: FinancialScenarioId; // 'base' (0% imprevistos) | 'with_contingency'
   laborOnlyMode?: boolean; // true cuando el presupuesto es Solo Mano de Obra (materiales = 0 €)
+  // Campos FIX 2.4.4: Retención de descuento de distribuidores/catálogo sobre PVP
+  materialDiscountPolicy?: MaterialDiscountPolicy; // default: 'retain_discount_on_pvp'
+  grossMaterialCostTotal?: number; // Valor materiales a PVP tarifa antes de descuentos
+  materialDiscountSavings?: number; // Ahorro comercial retenido = max(0, grossMaterialCostTotal - materialCostTotal)
+  averageMaterialDiscountPct?: number; // % descuento medio efectivo en materiales
+  saleDirectCost?: number; // CD base usado para calcular oferta al cliente (PVP mat + MO + MAQ si retiene dto.)
 }
 
 // ── ESTRUCTURA DEL INMUEBLE Y CONDICIONES LEGALES ─────────────────────────

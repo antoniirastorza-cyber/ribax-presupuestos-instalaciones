@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import Decimal from 'decimal.js';
 import {
+  AlertCircle,
   CheckCircle2,
   Package,
   Plus,
@@ -37,11 +38,19 @@ import {
 } from '../../../services/storage/admin-settings';
 import { DictationInput, NumericInput } from '../../ui/SmartInputs';
 
+export interface CatalogApplySummary {
+  updatedCount: number;
+  updatedComponentCount: number;
+  averageDiscountPct: number;
+}
+
 interface AdminCatalogTabProps {
   settings: AdminSettings;
   adminService: LocalAdminSettingsService;
   onSettingsUpdated: (updated: AdminSettings, message: string) => void;
-  onApplyToActiveEstimate?: (updated: AdminSettings) => void;
+  onApplyToActiveEstimate?: (
+    updated: AdminSettings
+  ) => CatalogApplySummary | void;
 }
 
 const SUGGESTED_SUPPLIERS = ['Saltoki', 'Sonepar', 'Rexel', 'Obramat'];
@@ -54,12 +63,42 @@ const DISCIPLINE_FILTERS: Array<{ id: 'all' | Discipline; label: string }> = [
   { id: 'general', label: 'Maquinaria / Otros' },
 ];
 
+function summarizeBaseMarketOverrides(overrides: BaseMarketOverridesMap): {
+  editedCount: number;
+  discountedCount: number;
+  avgDiscountPct: number;
+} {
+  let editedCount = 0;
+  let discountedCount = 0;
+  let dtoSum = new Decimal(0);
+
+  for (const ov of Object.values(overrides)) {
+    if (!ov) continue;
+    editedCount += 1;
+    const dto = ov.discountPct ?? 0;
+    if (dto > 0) {
+      discountedCount += 1;
+      dtoSum = dtoSum.plus(dto);
+    }
+  }
+
+  const avgDiscountPct =
+    discountedCount > 0
+      ? dtoSum.dividedBy(discountedCount).toDecimalPlaces(2).toNumber()
+      : 0;
+
+  return { editedCount, discountedCount, avgDiscountPct };
+}
+
 export function AdminCatalogTab({
   settings,
   adminService,
   onSettingsUpdated,
   onApplyToActiveEstimate,
 }: AdminCatalogTabProps) {
+  const initialBaseOverrides = settings.baseMarketOverrides ?? {};
+  const initialSummary = summarizeBaseMarketOverrides(initialBaseOverrides);
+
   const [laborRates, setLaborRates] = useState<LaborRateConfig[]>(
     settings.laborRates
   );
@@ -72,8 +111,12 @@ export function AdminCatalogTab({
   const [activeSelections, setActiveSelections] =
     useState<ActiveSupplierSelections>(settings.activeSupplierSelections ?? {});
   const [baseMarketOverrides, setBaseMarketOverrides] =
-    useState<BaseMarketOverridesMap>(settings.baseMarketOverrides ?? {});
-  const [batchBaseDiscountPct, setBatchBaseDiscountPct] = useState<number>(0);
+    useState<BaseMarketOverridesMap>(initialBaseOverrides);
+  const [batchBaseDiscountPct, setBatchBaseDiscountPct] = useState<number>(
+    initialSummary.avgDiscountPct
+  );
+  const batchBaseDiscountRef = useRef<number>(initialSummary.avgDiscountPct);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
   const [materialOverrides, setMaterialOverrides] = useState<
     MaterialOverrideConfig[]
   >(settings.materialOverrides ?? []);
@@ -136,6 +179,11 @@ export function AdminCatalogTab({
     });
   }, [searchTerm, disciplineFilter]);
 
+  const activeBaseSummary = useMemo(
+    () => summarizeBaseMarketOverrides(baseMarketOverrides),
+    [baseMarketOverrides]
+  );
+
   const handleAddSupplier = (rawName: string) => {
     const trimmed = rawName.trim();
     if (!trimmed) return;
@@ -152,6 +200,7 @@ export function AdminCatalogTab({
     };
     setSuppliers((prev) => [...prev, created]);
     setNewSupplierName('');
+    setHasUnsavedChanges(true);
   };
 
   const handleRemoveSupplier = (supplierId: string) => {
@@ -174,6 +223,7 @@ export function AdminCatalogTab({
       }
       return next;
     });
+    setHasUnsavedChanges(true);
   };
 
   const handleQuoteChange = (
@@ -204,6 +254,7 @@ export function AdminCatalogTab({
         },
       };
     });
+    setHasUnsavedChanges(true);
   };
 
   const handleBaseMarketChange = (
@@ -237,70 +288,113 @@ export function AdminCatalogTab({
         },
       };
     });
+    setHasUnsavedChanges(true);
   };
 
-  const handleResetBaseMarketItem = (resourceId: string) => {
-    setBaseMarketOverrides((prev) => {
-      if (!(resourceId in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[resourceId];
-      return copy;
-    });
-  };
+  const buildUpdatedSettings = (overrides?: {
+    laborRates?: LaborRateConfig[];
+    suppliers?: SupplierCompany[];
+    matrix?: SupplierPriceMatrix;
+    activeSelections?: ActiveSupplierSelections;
+    baseMarketOverrides?: BaseMarketOverridesMap;
+    materialOverrides?: MaterialOverrideConfig[];
+  }): AdminSettings => {
+    const nextLaborRates = overrides?.laborRates ?? laborRates;
+    const nextSuppliers = overrides?.suppliers ?? suppliers;
+    const nextMatrix = overrides?.matrix ?? matrix;
+    const nextSelections = overrides?.activeSelections ?? activeSelections;
+    const nextBaseMarket = overrides?.baseMarketOverrides ?? baseMarketOverrides;
+    const nextMatOverrides = overrides?.materialOverrides ?? materialOverrides;
 
-  const handleApplyBatchBaseDiscount = () => {
-    const cleanDto = Math.max(0, Math.min(95, batchBaseDiscountPct));
-    setBaseMarketOverrides((prev) => {
-      const next = { ...prev };
-      for (const comp of filteredCatalog) {
-        const existingPvp = next[comp.resourceId]?.pvp;
-        if (cleanDto === 0 && (existingPvp === undefined || existingPvp === comp.baseMarketPrice)) {
-          delete next[comp.resourceId];
-        } else {
-          next[comp.resourceId] = {
-            ...(existingPvp !== undefined ? { pvp: existingPvp } : {}),
-            discountPct: cleanDto,
-          };
-        }
-      }
-      return next;
-    });
-  };
-
-  const handleResetAllFilteredBaseMarket = () => {
-    setBaseMarketOverrides((prev) => {
-      const next = { ...prev };
-      for (const comp of filteredCatalog) {
-        delete next[comp.resourceId];
-      }
-      return next;
-    });
-  };
-
-  const buildUpdatedSettings = (): AdminSettings => {
     const syncedOverrides = syncSupplierMatrixToMaterialOverrides(
-      materialOverrides,
-      suppliers,
-      matrix,
-      activeSelections,
-      baseMarketOverrides
+      nextMatOverrides,
+      nextSuppliers,
+      nextMatrix,
+      nextSelections,
+      nextBaseMarket
     );
 
     return {
       ...settings,
-      laborRates,
-      suppliers,
-      supplierPriceMatrix: matrix,
-      activeSupplierSelections: activeSelections,
-      baseMarketOverrides,
+      laborRates: nextLaborRates,
+      suppliers: nextSuppliers,
+      supplierPriceMatrix: nextMatrix,
+      activeSupplierSelections: nextSelections,
+      baseMarketOverrides: nextBaseMarket,
       materialOverrides: syncedOverrides,
     };
+  };
+
+  const persistBaseMarketOverrides = async (
+    nextBaseMarket: BaseMarketOverridesMap,
+    message: string
+  ) => {
+    setBaseMarketOverrides(nextBaseMarket);
+    const updated = buildUpdatedSettings({
+      baseMarketOverrides: nextBaseMarket,
+    });
+    await adminService.saveAdminSettings(updated);
+    setMaterialOverrides(updated.materialOverrides);
+    setHasUnsavedChanges(false);
+    onSettingsUpdated(updated, message);
+  };
+
+  const handleResetBaseMarketItem = async (resourceId: string) => {
+    if (!(resourceId in baseMarketOverrides)) return;
+    const copy = { ...baseMarketOverrides };
+    delete copy[resourceId];
+    await persistBaseMarketOverrides(
+      copy,
+      'Precio y descuento de Base Mercado restaurados al catálogo original y guardados.'
+    );
+  };
+
+  const handleApplyBatchBaseDiscount = async () => {
+    const rawPct = batchBaseDiscountRef.current;
+    const cleanDto = Math.max(0, Math.min(95, Number.isFinite(rawPct) ? rawPct : 0));
+    setBatchBaseDiscountPct(cleanDto);
+
+    const next = { ...baseMarketOverrides };
+    for (const comp of filteredCatalog) {
+      const existingPvp = next[comp.resourceId]?.pvp;
+      if (
+        cleanDto === 0 &&
+        (existingPvp === undefined || existingPvp === comp.baseMarketPrice)
+      ) {
+        delete next[comp.resourceId];
+      } else {
+        next[comp.resourceId] = {
+          ...(existingPvp !== undefined ? { pvp: existingPvp } : {}),
+          discountPct: cleanDto,
+        };
+      }
+    }
+
+    const msg =
+      cleanDto > 0
+        ? `Descuento Base Mercado del ${cleanDto}% aplicado a ${filteredCatalog.length} componente(s) y guardado.`
+        : `Descuento Base Mercado restablecido al 0% en ${filteredCatalog.length} componente(s) y guardado.`;
+    await persistBaseMarketOverrides(next, msg);
+  };
+
+  const handleResetAllFilteredBaseMarket = async () => {
+    const next = { ...baseMarketOverrides };
+    for (const comp of filteredCatalog) {
+      delete next[comp.resourceId];
+    }
+    batchBaseDiscountRef.current = 0;
+    setBatchBaseDiscountPct(0);
+    await persistBaseMarketOverrides(
+      next,
+      `Valores originales de Base Mercado restaurados en ${filteredCatalog.length} componente(s) y guardados.`
+    );
   };
 
   const handleSaveAllCatalog = async () => {
     const updated = buildUpdatedSettings();
     await adminService.saveAdminSettings(updated);
     setMaterialOverrides(updated.materialOverrides);
+    setHasUnsavedChanges(false);
     onSettingsUpdated(
       updated,
       'Catálogo multiproveedor y tarifas de mano de obra guardados.'
@@ -311,35 +405,84 @@ export function AdminCatalogTab({
     const updated = buildUpdatedSettings();
     await adminService.saveAdminSettings(updated);
     setMaterialOverrides(updated.materialOverrides);
-    onApplyToActiveEstimate?.(updated);
-    onSettingsUpdated(
-      updated,
-      'Costes netos aplicados al presupuesto activo y escalera REA recalculada.'
-    );
+    setHasUnsavedChanges(false);
+    const applySummary = onApplyToActiveEstimate?.(updated);
+
+    let msg =
+      'Catálogo guardado y aplicado al presupuesto activo. Escalera REA recalculada.';
+    if (applySummary) {
+      if (applySummary.updatedCount > 0) {
+        const dtoText =
+          applySummary.averageDiscountPct > 0
+            ? ` (dto. medio ${applySummary.averageDiscountPct.toFixed(1)}%)`
+            : '';
+        msg = `Guardado y aplicado al presupuesto activo: ${applySummary.updatedCount} partida(s) / ${applySummary.updatedComponentCount} componente(s) actualizados${dtoText}.`;
+      } else {
+        msg =
+          'Catálogo guardado en este dispositivo. El presupuesto activo no tenía partidas con cambios pendientes.';
+      }
+    }
+    onSettingsUpdated(updated, msg);
   };
 
   return (
-    <div className="space-y-7">
-      {/* 1. TARIFAS DE MANO DE OBRA */}
-      <div className="space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h4 className="text-sm font-bold flex items-center gap-2">
-              <Wrench className="w-4 h-4 text-primary" />
-              Coste/Hora por Categoría Profesional (€/h)
-            </h4>
-            <p className="text-xs text-muted-foreground">
-              Se aplica como coste empresa/hora al generar partidas nuevas o recalcular desde Admin.
-            </p>
-          </div>
+    <div className="space-y-6">
+      {/* BARRA STICKY SIEMPRE VISIBLE PARA GUARDAR Y APLICAR */}
+      <div className="sticky top-0 z-20 -mx-1 px-3.5 py-2.5 rounded-xl border border-border bg-card/95 backdrop-blur-xs shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {hasUnsavedChanges ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-semibold">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              Cambios pendientes sin guardar
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 font-semibold">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              Catálogo y tarifas guardados
+            </span>
+          )}
+
+          {activeBaseSummary.discountedCount > 0 && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary/10 text-primary border border-primary/20 font-mono text-[11px] font-bold">
+              Dto. Base Mercado: {activeBaseSummary.discountedCount}/{catalogCounts.all} refs (media{' '}
+              {activeBaseSummary.avgDiscountPct.toFixed(1)}%)
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleSaveAllCatalog}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 shrink-0 shadow-2xs"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Guardar Tarifas y Catálogo</span>
           </button>
+
+          {onApplyToActiveEstimate && (
+            <button
+              type="button"
+              onClick={handleApplyToBudget}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-500/25 shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Aplicar al presupuesto activo</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 1. TARIFAS DE MANO DE OBRA */}
+      <div className="space-y-3">
+        <div>
+          <h4 className="text-sm font-bold flex items-center gap-2">
+            <Wrench className="w-4 h-4 text-primary" />
+            Coste/Hora por Categoría Profesional (€/h)
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            Se aplica como coste empresa/hora al generar partidas nuevas o recalcular desde Admin.
+          </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -382,6 +525,7 @@ export function AdminCatalogTab({
                           rateLaborOnly: laborOnlyVal,
                         };
                         setLaborRates(updated);
+                        setHasUnsavedChanges(true);
                       }}
                       suffix="€/h"
                     />
@@ -404,6 +548,7 @@ export function AdminCatalogTab({
                           rateLaborOnly: val,
                         };
                         setLaborRates(updated);
+                        setHasUnsavedChanges(true);
                       }}
                       suffix="€/h"
                     />
@@ -417,27 +562,14 @@ export function AdminCatalogTab({
 
       {/* 2. CATÁLOGO BASE MULTIPROVEEDOR */}
       <div className="space-y-4 pt-4 border-t border-border">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            <h4 className="text-sm font-bold flex items-center gap-2">
-              <Package className="w-4 h-4 text-primary" />
-              Catálogo de Componentes Base y Comparativa por Casa Comercial ({BASE_COMPONENTS_CATALOG.length})
-            </h4>
-            <p className="text-xs text-muted-foreground">
-              Añade tus distribuidores (Saltoki, Sonepar, Rexel, Obramat...), introduce su PVP y % de descuento y elige qué proveedor aplicar al cálculo.
-            </p>
-          </div>
-
-          {onApplyToActiveEstimate && (
-            <button
-              type="button"
-              onClick={handleApplyToBudget}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-500/20 shrink-0"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Aplicar al presupuesto activo</span>
-            </button>
-          )}
+        <div>
+          <h4 className="text-sm font-bold flex items-center gap-2">
+            <Package className="w-4 h-4 text-primary" />
+            Catálogo de Componentes Base y Comparativa por Casa Comercial ({BASE_COMPONENTS_CATALOG.length})
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            Añade tus distribuidores (Saltoki, Sonepar, Rexel, Obramat...), introduce su PVP y % de descuento y elige qué proveedor aplicar al cálculo.
+          </p>
         </div>
 
         {/* Gestión de Casas Comerciales / Proveedores */}
@@ -557,7 +689,10 @@ export function AdminCatalogTab({
                   min={0}
                   max={95}
                   value={batchBaseDiscountPct}
-                  onChange={setBatchBaseDiscountPct}
+                  onChange={(val) => {
+                    batchBaseDiscountRef.current = val;
+                    setBatchBaseDiscountPct(val);
+                  }}
                   suffix="%"
                 />
               </div>
@@ -787,12 +922,13 @@ export function AdminCatalogTab({
                     <td className="py-2.5 px-3 border-l border-border align-top space-y-1">
                       <select
                         value={selectedVal}
-                        onChange={(e) =>
+                        onChange={(e) => {
                           setActiveSelections((prev) => ({
                             ...prev,
                             [comp.resourceId]: e.target.value,
-                          }))
-                        }
+                          }));
+                          setHasUnsavedChanges(true);
+                        }}
                         className="w-full px-2 py-1.5 rounded-lg border border-border bg-background text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-ring"
                       >
                         <option value="base">
@@ -947,16 +1083,12 @@ export function AdminCatalogTab({
                   };
                   const updatedMats = [...materialOverrides, newMat];
                   setMaterialOverrides(updatedMats);
-                  const updated: AdminSettings = {
-                    ...settings,
-                    laborRates,
-                    suppliers,
-                    supplierPriceMatrix: matrix,
-                    activeSupplierSelections: activeSelections,
-                    baseMarketOverrides,
+                  const updated = buildUpdatedSettings({
                     materialOverrides: updatedMats,
-                  };
+                  });
                   await adminService.saveAdminSettings(updated);
+                  setMaterialOverrides(updated.materialOverrides);
+                  setHasUnsavedChanges(false);
                   setShowNewMaterialForm(false);
                   setNewMatName('');
                   setNewMatPvp(0);
@@ -999,12 +1131,12 @@ export function AdminCatalogTab({
                     const updatedMats = materialOverrides.filter(
                       (m) => m.id !== mat.id
                     );
-                    setMaterialOverrides(updatedMats);
-                    const updated: AdminSettings = {
-                      ...settings,
+                    const updated = buildUpdatedSettings({
                       materialOverrides: updatedMats,
-                    };
+                    });
                     await adminService.saveAdminSettings(updated);
+                    setMaterialOverrides(updated.materialOverrides);
+                    setHasUnsavedChanges(false);
                     onSettingsUpdated(updated, 'Material eliminado.');
                   }}
                   className="p-1 rounded text-muted-foreground hover:text-destructive shrink-0"

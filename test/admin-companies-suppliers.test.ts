@@ -317,7 +317,19 @@ describe('Hito 6.1 — Empresas Instaladoras, Logo en PDFs, Catálogo Multiprove
 
     expect(applied.updatedCount).toBe(1);
     expect(applied.estimate.financials.materialCostTotal).toBe(57.5); // 10 * 5.75
-    expect(applied.estimate.financials.netTaxBase).toBeLessThan(
+    // Política por defecto: retener descuento sobre PVP (11,50 €/ud Sonepar) aumentando el Beneficio Neto Real
+    expect(applied.estimate.financials.materialDiscountPolicy).toBe('retain_discount_on_pvp');
+    expect(applied.estimate.financials.grossMaterialCostTotal).toBe(115);
+    expect(applied.estimate.financials.materialDiscountSavings).toBe(57.5);
+    expect(applied.estimate.financials.netProfitAmount).toBeGreaterThan(
+      estimate.financials.netProfitAmount ?? 0
+    );
+
+    // Conmutar a política "Trasladar descuento al cliente": reduce la Base Imponible frente al presupuesto original
+    const passedToClient = recalculateEstimateFinancials(applied.estimate, {
+      materialDiscountPolicy: 'pass_discount_to_client',
+    });
+    expect(passedToClient.financials.netTaxBase).toBeLessThan(
       estimate.financials.netTaxBase
     );
   });

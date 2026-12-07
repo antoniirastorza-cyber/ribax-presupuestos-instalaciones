@@ -17,7 +17,7 @@ import {
   Building2,
   Sparkles,
 } from 'lucide-react';
-import type { Estimate, VatRegimeType } from '../../types/domain';
+import type { Estimate, MaterialDiscountPolicy, VatRegimeType } from '../../types/domain';
 import { cn } from '../../lib/utils';
 import { formatCurrency, roundMoney, toDecimal } from '../../lib/math/money';
 import {
@@ -117,6 +117,8 @@ export function Step3MarginsAndTax({
   const activeScenario =
     estimate.financials.activeScenario ?? (contingencyPct > 0 ? 'with_contingency' : 'base');
   const laborOnlyMode = Boolean(estimate.financials.laborOnlyMode);
+  const materialDiscountPolicy: MaterialDiscountPolicy =
+    estimate.financials.materialDiscountPolicy ?? 'retain_discount_on_pvp';
 
   // 2. Live financial ladder synchronized with chapters & persisted parameters
   const liveFinancials = useMemo(
@@ -124,6 +126,7 @@ export function Step3MarginsAndTax({
       calculatePricingLadder({
         directCostTotal: costBreakdown.directCostTotal,
         materialCostTotal: costBreakdown.materialCostTotal,
+        grossMaterialCostTotal: costBreakdown.grossMaterialCostTotal,
         laborCostTotal: costBreakdown.laborCostTotal,
         laborHoursTotal: costBreakdown.laborHoursTotal,
         machineryCostTotal: costBreakdown.machineryCostTotal,
@@ -131,6 +134,7 @@ export function Step3MarginsAndTax({
         contingencyPct,
         activeScenario,
         laborOnlyMode,
+        materialDiscountPolicy,
         overheadPercentage: estimate.financials.overheadPercentage,
         industrialProfitPercentage: estimate.financials.industrialProfitPercentage,
         commercialDiscountPercentage: commercialDiscountPct,
@@ -150,6 +154,7 @@ export function Step3MarginsAndTax({
       contingencyPct,
       activeScenario,
       laborOnlyMode,
+      materialDiscountPolicy,
       isNaturalPersonOrCommunity,
       isDwellingOverTwoYears,
     ]
@@ -247,6 +252,15 @@ export function Step3MarginsAndTax({
     liveFinancials.executionCostWithContingency ?? executionCost;
   const grossSaleSubtotal = liveFinancials.grossSaleSubtotal ?? 0;
   const commercialDiscountAmount = liveFinancials.commercialDiscountAmount ?? 0;
+  const materialDiscountSavings = liveFinancials.materialDiscountSavings ?? 0;
+  const grossMaterialCostTotal =
+    liveFinancials.grossMaterialCostTotal ?? costBreakdown.materialCostTotal;
+  const averageMaterialDiscountPct = liveFinancials.averageMaterialDiscountPct ?? 0;
+  const saleDirectCost = liveFinancials.saleDirectCost ?? cdTotal;
+  const hasRetainedDiscount =
+    !laborOnlyMode &&
+    materialDiscountSavings > 0 &&
+    materialDiscountPolicy === 'retain_discount_on_pvp';
 
   return (
     <div className="max-w-7xl mx-auto py-8 px-4 sm:px-6 space-y-8">
@@ -342,7 +356,22 @@ export function Step3MarginsAndTax({
             {formatCurrency(netProfitAmount)}
           </span>
           <span className="text-[11px] text-muted-foreground block mt-1">
-            Margen bruto s/CD: <span className="font-mono font-semibold text-foreground">{formatCurrency(grossMarginAmount)}</span> ({formatPct(grossMarginOnSalePct)})
+            {hasRetainedDiscount ? (
+              <>
+                BI {formatCurrency(liveFinancials.industrialProfitAmount)} +{' '}
+                <strong className="text-emerald-600 dark:text-emerald-400">
+                  Dto. {formatCurrency(materialDiscountSavings)}
+                </strong>
+              </>
+            ) : (
+              <>
+                Margen bruto s/CD:{' '}
+                <span className="font-mono font-semibold text-foreground">
+                  {formatCurrency(grossMarginAmount)}
+                </span>{' '}
+                ({formatPct(grossMarginOnSalePct)})
+              </>
+            )}
           </span>
         </div>
 
@@ -401,16 +430,28 @@ export function Step3MarginsAndTax({
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5 font-medium">
                     <Package className="w-3.5 h-3.5 text-sky-500" />
-                    Materiales (neto)
+                    Materiales (neto real)
                   </span>
                   <span className="font-mono font-semibold">{formatPct(matSharePct)}</span>
                 </div>
                 <div className="text-base font-bold font-mono text-foreground">
                   {formatCurrency(costBreakdown.materialCostTotal)}
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  Con descuentos de proveedor aplicados
-                </p>
+                {!laborOnlyMode && materialDiscountSavings > 0 ? (
+                  <div className="space-y-0.5 text-[11px]">
+                    <p className="text-muted-foreground font-mono">
+                      PVP tarifa: {formatCurrency(grossMaterialCostTotal)}
+                    </p>
+                    <p className="text-emerald-600 dark:text-emerald-400 font-semibold font-mono">
+                      -{formatCurrency(materialDiscountSavings)} (-{averageMaterialDiscountPct.toFixed(1)}%{' '}
+                      {materialDiscountPolicy === 'retain_discount_on_pvp' ? 'retenido' : 'trasladado'})
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">
+                    Con descuentos de proveedor aplicados
+                  </p>
+                )}
               </div>
 
               <div className="p-3.5 rounded-lg border border-border bg-muted/20 space-y-1">
@@ -470,6 +511,68 @@ export function Step3MarginsAndTax({
                 />
               </div>
             )}
+            {/* Política de Descuentos de Distribuidores / Catálogo */}
+            {!laborOnlyMode && (
+              <div className="p-3.5 rounded-xl border border-border bg-muted/15 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-foreground">
+                    Política de Descuentos de Distribuidores / Catálogo
+                  </span>
+                  {materialDiscountSavings > 0 && (
+                    <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                      Ahorro distribuidores: {formatCurrency(materialDiscountSavings)} (
+                      {averageMaterialDiscountPct.toFixed(1)}% medio)
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateFinancials({
+                        materialDiscountPolicy: 'retain_discount_on_pvp',
+                      })
+                    }
+                    className={cn(
+                      'p-2.5 rounded-lg border text-left transition-all',
+                      materialDiscountPolicy === 'retain_discount_on_pvp'
+                        ? 'bg-emerald-500/10 border-emerald-500/50 text-foreground ring-1 ring-emerald-500/40'
+                        : 'bg-background border-border hover:bg-muted/40 text-muted-foreground'
+                    )}
+                  >
+                    <span className="text-xs font-bold block text-foreground">
+                      Facturar a PVP y retener descuento (Recomendado)
+                    </span>
+                    <span className="text-[11px] text-muted-foreground block mt-0.5">
+                      La oferta al cliente se calcula sobre PVP; el descuento del distribuidor suma directamente al Beneficio Neto Real.
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateFinancials({
+                        materialDiscountPolicy: 'pass_discount_to_client',
+                      })
+                    }
+                    className={cn(
+                      'p-2.5 rounded-lg border text-left transition-all',
+                      materialDiscountPolicy === 'pass_discount_to_client'
+                        ? 'bg-primary/10 border-primary text-foreground ring-1 ring-primary/40'
+                        : 'bg-background border-border hover:bg-muted/40 text-muted-foreground'
+                    )}
+                  >
+                    <span className="text-xs font-bold block text-foreground">
+                      Trasladar descuento al cliente (Abaratar oferta)
+                    </span>
+                    <span className="text-[11px] text-muted-foreground block mt-0.5">
+                      La escalera de precios y Base Imponible al cliente parten del coste neto tras descuentos de proveedor.
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Presets rápidos de márgenes */}
@@ -524,20 +627,80 @@ export function Step3MarginsAndTax({
             </div>
 
             <div className="divide-y divide-border text-sm">
-              {/* Fila 1: CD */}
-              <div className="px-4 py-3 flex items-center justify-between gap-3 bg-card">
-                <div>
-                  <span className="font-semibold text-foreground block">
-                    Coste Directo (CD)
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    Suma de materiales, mano de obra y equipos de los capítulos
+              {/* Fila 1: CD Real y desglose PVP vs Neto cuando hay ahorro retenido */}
+              {hasRetainedDiscount ? (
+                <>
+                  <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-card">
+                    <div>
+                      <span className="font-medium text-foreground block">
+                        Materiales a PVP tarifa (base oferta cliente)
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        Valor bruto de mercado antes de tus descuentos de distribuidor / Base Mercado
+                      </span>
+                    </div>
+                    <span className="font-mono font-semibold text-foreground shrink-0">
+                      {formatCurrency(grossMaterialCostTotal)}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-emerald-500/5">
+                    <div>
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-400 block">
+                        − Ahorro descuentos distribuidores (retenido)
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        Descuento medio efectivo del {averageMaterialDiscountPct.toFixed(2)}% retenido como rentabilidad interna
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                      −{formatCurrency(materialDiscountSavings)}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-card">
+                    <div>
+                      <span className="font-semibold text-foreground block">
+                        = Materiales directos (coste neto real adquisición)
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        Coste real de compra en distribuidores (usado también en regla AEAT 40%)
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-foreground shrink-0">
+                      {formatCurrency(costBreakdown.materialCostTotal)}
+                    </span>
+                  </div>
+                  <div className="px-4 py-3 flex items-center justify-between gap-3 bg-muted/20">
+                    <div>
+                      <span className="font-bold text-foreground block">
+                        Coste Directo Real (CD Real = Mat. neto + MO + Maq.)
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        Base real de desembolso de obra · Base CD sobre PVP para oferta cliente:{' '}
+                        <span className="font-mono font-semibold text-foreground">
+                          {formatCurrency(saleDirectCost)}
+                        </span>
+                      </span>
+                    </div>
+                    <span className="font-mono font-extrabold text-foreground shrink-0">
+                      {formatCurrency(cdTotal)}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="px-4 py-3 flex items-center justify-between gap-3 bg-card">
+                  <div>
+                    <span className="font-semibold text-foreground block">
+                      Coste Directo (CD)
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      Suma de materiales, mano de obra y equipos de los capítulos
+                    </span>
+                  </div>
+                  <span className="font-mono font-bold text-foreground shrink-0">
+                    {formatCurrency(cdTotal)}
                   </span>
                 </div>
-                <span className="font-mono font-bold text-foreground shrink-0">
-                  {formatCurrency(cdTotal)}
-                </span>
-              </div>
+              )}
 
               {/* Fila 2: CI % */}
               <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card">
@@ -904,9 +1067,13 @@ export function Step3MarginsAndTax({
                   : 'border-destructive/40 bg-destructive/10'
               )}
             >
-              <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
-                Beneficio Neto Real (tras CI + GG)
-              </span>
+              <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground block">
+                <span>
+                  {hasRetainedDiscount
+                    ? 'Beneficio Neto Real (BI + Ahorro distribuidores)'
+                    : 'Beneficio Neto Real (tras CI + GG)'}
+                </span>
+              </div>
               <div
                 className={cn(
                   'text-xl font-black font-mono',
@@ -917,6 +1084,13 @@ export function Step3MarginsAndTax({
               >
                 {formatCurrency(netProfitAmount)}
               </div>
+              {hasRetainedDiscount && (
+                <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+                  BI {formatCurrency(liveFinancials.industrialProfitAmount)} + Ahorro{' '}
+                  {formatCurrency(materialDiscountSavings)}
+                  {commercialDiscountAmount > 0 && ` − Dto. ${formatCurrency(commercialDiscountAmount)}`}
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                 <span>
                   s/ Venta:{' '}

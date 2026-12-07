@@ -1173,24 +1173,38 @@ const BASE_CATALOG_BY_ID = new Map<string, BaseCatalogComponent>(
   BASE_COMPONENTS_CATALOG.map((c) => [c.resourceId, c])
 );
 
-function buildEffectiveMaterialCostMap(
+interface EffectiveMaterialResolutionEntry {
+  pvpPrice: number;
+  discountPercent: number;
+  netCost: number;
+  sourceLabel: string;
+}
+
+function buildEffectiveMaterialResolutionMap(
   ctx: CatalogAdminContext
-): Map<string, number> {
-  const costMap = new Map<string, number>();
+): Map<string, EffectiveMaterialResolutionEntry> {
+  const resMap = new Map<string, EffectiveMaterialResolutionEntry>();
+  const suppliers = ctx.suppliers ?? [];
+  const supplierNameById = new Map(suppliers.map((s) => [s.id, s.name]));
+  const selections = ctx.activeSupplierSelections ?? {};
+  const matrix = ctx.supplierPriceMatrix ?? {};
+  const baseOverrides = ctx.baseMarketOverrides ?? {};
 
   for (const ov of ctx.materialOverrides ?? []) {
     if (ov.resourceId && ov.pvpPrice > 0) {
-      costMap.set(
-        ov.resourceId,
-        calculateSupplierNetCost(ov.pvpPrice, ov.discountPercent)
-      );
+      const selectedSupId = selections[ov.resourceId];
+      const supName =
+        selectedSupId && selectedSupId !== 'base'
+          ? supplierNameById.get(selectedSupId)
+          : undefined;
+      resMap.set(ov.resourceId, {
+        pvpPrice: roundMoney(ov.pvpPrice),
+        discountPercent: roundMoney(ov.discountPercent),
+        netCost: calculateSupplierNetCost(ov.pvpPrice, ov.discountPercent),
+        sourceLabel: supName || 'Base Mercado',
+      });
     }
   }
-
-  const suppliers = ctx.suppliers ?? [];
-  const matrix = ctx.supplierPriceMatrix ?? {};
-  const selections = ctx.activeSupplierSelections ?? {};
-  const baseOverrides = ctx.baseMarketOverrides ?? {};
 
   for (const comp of BASE_COMPONENTS_CATALOG) {
     const selectedId = selections[comp.resourceId];
@@ -1204,12 +1218,17 @@ function buildEffectiveMaterialCostMap(
         baseOverrides
       );
       if (resolved.sourceType === 'supplier' || hasBaseOverride) {
-        costMap.set(comp.resourceId, resolved.netCost);
+        resMap.set(comp.resourceId, {
+          pvpPrice: resolved.pvpPrice,
+          discountPercent: resolved.discountPercent,
+          netCost: resolved.netCost,
+          sourceLabel: resolved.supplierName || 'Base Mercado',
+        });
       }
     }
   }
 
-  return costMap;
+  return resMap;
 }
 
 export type CanonicalLaborRoleId = 'lr-elec' | 'lr-font' | 'lr-frig' | 'lr-ayud';
@@ -1282,17 +1301,26 @@ export interface ApplyAdminCostsOptions {
 
 /**
  * Applies saved Admin net material costs (from supplier matrix / Base Mercado overrides)
- * and labor hourly rates (Obra+Mat vs Solo MO) onto LineItems without mutating inputs.
+ * and labor hourly rates (Obra+Mat vs Solo MO) onto LineItems without mutating inputs,
+ * storing `listPrice`, `discountPct`, and `priceSource` on material components.
  */
 export function applyAdminCostsToLineItems(
   items: LineItem[],
   adminContext: CatalogAdminContext,
   options: ApplyAdminCostsOptions = {}
-): { items: LineItem[]; updatedCount: number } {
-  const matCostMap = buildEffectiveMaterialCostMap(adminContext);
+): {
+  items: LineItem[];
+  updatedCount: number;
+  updatedComponentCount: number;
+  averageDiscountPct: number;
+} {
+  const matResolutionMap = buildEffectiveMaterialResolutionMap(adminContext);
   const laborOnlyMode = Boolean(options.laborOnlyMode);
   const restoreBase = Boolean(options.restoreBaseCatalogPrices);
   let updatedCount = 0;
+  let updatedComponentCount = 0;
+  let discountSumDec = toDecimal(0);
+  let discountedComponentCount = 0;
 
   const updatedItems = items.map((item) => {
     if (item.components.length === 0) return item;
@@ -1302,31 +1330,80 @@ export function applyAdminCostsToLineItems(
 
     const updatedComponents = item.components.map((comp) => {
       let nextUnitCost = comp.unitCost;
+      let nextListPrice = comp.listPrice;
+      let nextDiscountPct = comp.discountPct;
+      let nextPriceSource = comp.priceSource;
 
       if (comp.kind === 'material') {
         if (laborOnlyMode) {
-          if (comp.unitCost !== 0) {
+          if (
+            comp.unitCost !== 0 ||
+            comp.listPrice !== 0 ||
+            comp.discountPct !== 0 ||
+            comp.priceSource !== undefined
+          ) {
             nextUnitCost = 0;
+            nextListPrice = 0;
+            nextDiscountPct = 0;
+            nextPriceSource = undefined;
             itemChanged = true;
+            updatedComponentCount += 1;
           }
         } else {
-          const overrideCost = matCostMap.get(comp.resourceId);
-          if (overrideCost !== undefined && overrideCost !== comp.unitCost) {
-            nextUnitCost = overrideCost;
-            itemChanged = true;
-          } else if (overrideCost === undefined && restoreBase) {
-            const baseCatalogItem = BASE_CATALOG_BY_ID.get(comp.resourceId);
-            if (baseCatalogItem && baseCatalogItem.baseMarketPrice !== comp.unitCost) {
-              nextUnitCost = roundMoney(baseCatalogItem.baseMarketPrice);
+          const resolved = matResolutionMap.get(comp.resourceId);
+          if (resolved) {
+            if (
+              resolved.netCost !== comp.unitCost ||
+              resolved.pvpPrice !== comp.listPrice ||
+              resolved.discountPercent !== comp.discountPct ||
+              resolved.sourceLabel !== comp.priceSource
+            ) {
+              nextUnitCost = resolved.netCost;
+              nextListPrice = resolved.pvpPrice;
+              nextDiscountPct = resolved.discountPercent;
+              nextPriceSource = resolved.sourceLabel;
               itemChanged = true;
+              updatedComponentCount += 1;
+            }
+            if (resolved.discountPercent > 0) {
+              discountSumDec = discountSumDec.plus(toDecimal(resolved.discountPercent));
+              discountedComponentCount += 1;
+            }
+          } else if (restoreBase) {
+            const baseCatalogItem = BASE_CATALOG_BY_ID.get(comp.resourceId);
+            if (baseCatalogItem) {
+              const basePvp = roundMoney(baseCatalogItem.baseMarketPrice);
+              if (
+                basePvp !== comp.unitCost ||
+                basePvp !== comp.listPrice ||
+                0 !== comp.discountPct ||
+                'Base Mercado' !== comp.priceSource
+              ) {
+                nextUnitCost = basePvp;
+                nextListPrice = basePvp;
+                nextDiscountPct = 0;
+                nextPriceSource = 'Base Mercado';
+                itemChanged = true;
+                updatedComponentCount += 1;
+              }
             }
           }
         }
       } else if (comp.kind === 'machinery') {
-        const overrideCost = matCostMap.get(comp.resourceId);
-        if (overrideCost !== undefined && overrideCost !== comp.unitCost) {
-          nextUnitCost = overrideCost;
+        const resolved = matResolutionMap.get(comp.resourceId);
+        if (
+          resolved &&
+          (resolved.netCost !== comp.unitCost ||
+            resolved.pvpPrice !== comp.listPrice ||
+            resolved.discountPercent !== comp.discountPct ||
+            resolved.sourceLabel !== comp.priceSource)
+        ) {
+          nextUnitCost = resolved.netCost;
+          nextListPrice = resolved.pvpPrice;
+          nextDiscountPct = resolved.discountPercent;
+          nextPriceSource = resolved.sourceLabel;
           itemChanged = true;
+          updatedComponentCount += 1;
         }
       } else if (comp.kind === 'labor') {
         const rate = resolveLaborHourlyRate(
@@ -1338,6 +1415,7 @@ export function applyAdminCostsToLineItems(
         if (rate !== null && rate > 0 && rate !== comp.unitCost) {
           nextUnitCost = rate;
           itemChanged = true;
+          updatedComponentCount += 1;
         }
       }
 
@@ -1350,6 +1428,9 @@ export function applyAdminCostsToLineItems(
         ...comp,
         unitCost: roundMoney(nextUnitCost),
         totalCost: roundMoney(compTotalDec),
+        ...(nextListPrice !== undefined ? { listPrice: roundMoney(nextListPrice) } : {}),
+        ...(nextDiscountPct !== undefined ? { discountPct: roundMoney(nextDiscountPct) } : {}),
+        ...(nextPriceSource !== undefined ? { priceSource: nextPriceSource } : {}),
       };
     });
 
@@ -1367,7 +1448,17 @@ export function applyAdminCostsToLineItems(
     };
   });
 
-  return { items: updatedItems, updatedCount };
+  const averageDiscountPct =
+    discountedComponentCount > 0
+      ? roundMoney(discountSumDec.dividedBy(discountedComponentCount))
+      : 0;
+
+  return {
+    items: updatedItems,
+    updatedCount,
+    updatedComponentCount,
+    averageDiscountPct,
+  };
 }
 
 /**
@@ -1378,10 +1469,18 @@ export function applyAdminCostsToEstimate(
   estimate: Estimate,
   adminContext: CatalogAdminContext,
   options: ApplyAdminCostsOptions = {}
-): { estimate: Estimate; updatedCount: number } {
+): {
+  estimate: Estimate;
+  updatedCount: number;
+  updatedComponentCount: number;
+  averageDiscountPct: number;
+} {
   const effectiveLaborOnly =
     options.laborOnlyMode ?? Boolean(estimate.financials.laborOnlyMode);
   let totalUpdated = 0;
+  let totalUpdatedComponents = 0;
+  let weightedDtoSumDec = toDecimal(0);
+  let dtoWeightCount = 0;
 
   const nextChapters = estimate.chapters.map((chap) => {
     const res = applyAdminCostsToLineItems(chap.items, adminContext, {
@@ -1389,6 +1488,13 @@ export function applyAdminCostsToEstimate(
       laborOnlyMode: effectiveLaborOnly,
     });
     totalUpdated += res.updatedCount;
+    totalUpdatedComponents += res.updatedComponentCount;
+    if (res.averageDiscountPct > 0 && res.updatedComponentCount > 0) {
+      weightedDtoSumDec = weightedDtoSumDec.plus(
+        toDecimal(res.averageDiscountPct).times(res.updatedComponentCount)
+      );
+      dtoWeightCount += res.updatedComponentCount;
+    }
     return {
       ...chap,
       items: res.items,
@@ -1400,9 +1506,17 @@ export function applyAdminCostsToEstimate(
     chapters: nextChapters,
   });
 
+  // Fallback average discount directly from recalculated financials if component weights matched existing discounts
+  const averageDiscountPct =
+    dtoWeightCount > 0
+      ? roundMoney(weightedDtoSumDec.dividedBy(dtoWeightCount))
+      : recalculated.financials.averageMaterialDiscountPct ?? 0;
+
   return {
     estimate: recalculated,
     updatedCount: totalUpdated,
+    updatedComponentCount: totalUpdatedComponents,
+    averageDiscountPct,
   };
 }
 
