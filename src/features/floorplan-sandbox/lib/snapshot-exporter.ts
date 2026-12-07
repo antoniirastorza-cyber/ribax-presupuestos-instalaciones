@@ -160,6 +160,70 @@ export async function capture3DCanvasToPng(
   return outCanvas.toDataURL('image/png');
 }
 
+/**
+ * Captura un esquema SVG frontal de Alzado de Pared a PNG de alta resolución (escala 2x)
+ * con cabecera y leyenda para su futura inserción en _Hoja_Obra.pdf (Fase 2.4).
+ */
+export async function captureElevationSvgToPng(
+  svgElement: SVGSVGElement,
+  metadata: SnapshotMetadata,
+  wallTitle: string
+): Promise<string> {
+  const rect = svgElement.getBoundingClientRect();
+  const vb = svgElement.viewBox?.baseVal;
+  const baseW = Math.max(840, Math.round(rect.width || vb?.width || 960));
+  const baseH = Math.max(400, Math.round(rect.height || vb?.height || 460));
+  const scale = 2;
+  const headerH = 58;
+  const footerH = 44;
+
+  const clone = svgElement.cloneNode(true) as SVGSVGElement;
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', String(baseW));
+  clone.setAttribute('height', String(baseH));
+  clone.style.color = '#334155';
+
+  const serialized = replaceCssVarsForLightPrint(
+    new XMLSerializer().serializeToString(clone)
+  );
+  const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+  const blobUrl = URL.createObjectURL(blob);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new window.Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('No se pudo rasterizar el alzado SVG.'));
+      el.src = blobUrl;
+    });
+
+    const outW = baseW * scale;
+    const outH = baseH * scale + headerH + footerH;
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Contexto Canvas 2D no disponible.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(img, 0, headerH, outW, baseH * scale);
+    drawHeaderAndLegend(
+      ctx,
+      outW,
+      outH,
+      headerH,
+      footerH,
+      metadata,
+      `Alzado · ${wallTitle}`
+    );
+
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
 export function downloadPngDataUrl(dataUrl: string, fileName: string): void {
   const link = document.createElement('a');
   link.href = dataUrl;

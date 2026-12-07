@@ -167,13 +167,13 @@ export type SnapSizeCm = 0 | 1 | 5 | 10 | 25 | 50 | 100;
 
 export type SnapMode = SnapSizeCm;
 
-export type ViewportMode = '2d' | '3d' | 'split';
+export type ViewportMode = '2d' | '3d' | 'split' | 'elevations';
 
 export interface FloorplanSnapshot {
   id: string;
   floorId: string;
   floorName: string;
-  mode: '2d' | '3d';
+  mode: '2d' | '3d' | 'elevation';
   label: string;
   dataUrl: string;
   createdAt: string;
@@ -272,6 +272,9 @@ export interface ComputedRouteSegment {
   ceilingLegStartIndex?: number;
   isUpperWallBand?: boolean;
   roomHasFalseCeiling?: boolean;
+  isHorizontalWallBridge?: boolean;
+  sharedVerticalChannelCm?: number;
+  wallRef?: { roomId: string; wallIndex: number };
   diameterMm?: DrainDiameterMm;
   horizontalMeters: number;
   verticalMeters: number;

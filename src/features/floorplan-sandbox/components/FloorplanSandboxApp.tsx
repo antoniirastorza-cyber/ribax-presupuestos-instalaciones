@@ -11,6 +11,7 @@ import {
   Plus,
   Redo2,
   RotateCcw,
+  Ruler,
   ShieldAlert,
   Sparkles,
   Square,
@@ -39,6 +40,7 @@ import { FloorplanCanvas } from './FloorplanCanvas';
 import { InspectorPanel, type InspectorTab } from './InspectorPanel';
 import { LidarImportModal } from './LidarImportModal';
 import { PaletteSidebar } from './PaletteSidebar';
+import { WallElevationsView } from './WallElevationsView';
 
 const Floorplan3DView = lazy(() => import('./Floorplan3DView'));
 
@@ -457,6 +459,19 @@ export default function FloorplanSandboxApp() {
               <Columns2 className="w-3 h-3" />
               2D + 3D
             </button>
+            <button
+              type="button"
+              onClick={() => setViewportMode('elevations')}
+              className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors ${
+                viewportMode === 'elevations'
+                  ? 'bg-background text-primary font-semibold shadow-sm border border-border'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+              title="Alzados frontales acotados de cada pared para replanteo en obra"
+            >
+              <Ruler className="w-3 h-3" />
+              Alzados Obra
+            </button>
           </div>
 
           <button
@@ -676,6 +691,20 @@ export default function FloorplanSandboxApp() {
           </div>
         )}
 
+        {viewportMode === 'elevations' && (
+          <WallElevationsView
+            floor={activeFloor}
+            rooms={activeRooms}
+            openings={activeOpenings}
+            mepElements={activeMep}
+            routingResult={routingResult}
+            projectTitle={project.name}
+            areaM2={activeAreaM2}
+            onSaveSnapshot={addSnapshot}
+            onNotify={flashStatus}
+          />
+        )}
+
         <InspectorPanel
           activeTab={inspectorTab}
           onChangeTab={setInspectorTab}
@@ -711,7 +740,7 @@ export default function FloorplanSandboxApp() {
             <div className="flex items-center gap-2">
               <Camera className="w-4 h-4 text-primary" />
               <h3 className="text-xs font-bold text-foreground">
-                Capturar Plano PNG y Galería para PDF ({snapshots.length}/6)
+                Capturar Plano PNG y Galería para PDF ({snapshots.length}/20)
               </h3>
             </div>
             <button
@@ -726,7 +755,7 @@ export default function FloorplanSandboxApp() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <button
               type="button"
-              disabled={viewportMode === '3d'}
+              disabled={viewportMode !== '2d' && viewportMode !== 'split'}
               onClick={() => void handleCapturePng('2d', 'download')}
               className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border border-border bg-background hover:bg-muted font-medium disabled:opacity-40"
             >
@@ -735,7 +764,7 @@ export default function FloorplanSandboxApp() {
             </button>
             <button
               type="button"
-              disabled={viewportMode === '3d'}
+              disabled={viewportMode !== '2d' && viewportMode !== 'split'}
               onClick={() => void handleCapturePng('2d', 'gallery')}
               className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-primary text-primary-foreground font-semibold disabled:opacity-40"
             >
@@ -744,7 +773,7 @@ export default function FloorplanSandboxApp() {
             </button>
             <button
               type="button"
-              disabled={viewportMode === '2d'}
+              disabled={viewportMode !== '3d' && viewportMode !== 'split'}
               onClick={() => void handleCapturePng('3d', 'download')}
               className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border border-border bg-background hover:bg-muted font-medium disabled:opacity-40"
             >
@@ -753,7 +782,7 @@ export default function FloorplanSandboxApp() {
             </button>
             <button
               type="button"
-              disabled={viewportMode === '2d'}
+              disabled={viewportMode !== '3d' && viewportMode !== 'split'}
               onClick={() => void handleCapturePng('3d', 'gallery')}
               className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-primary text-primary-foreground font-semibold disabled:opacity-40"
             >

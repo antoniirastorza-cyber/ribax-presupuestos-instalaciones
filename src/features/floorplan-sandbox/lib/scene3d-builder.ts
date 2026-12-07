@@ -515,14 +515,16 @@ export function build3DSceneData(
     const runY =
       seg.kind === 'drain_pvc'
         ? 0.02
-        : isUpperWallBandFloor
-          ? Number(Math.min(maxCeilingM - 0.08, baseRunY).toFixed(4))
-          : Number(
-              Math.max(
-                0.02,
-                segHasFalseCeiling ? baseRunY - stagger : baseRunY + stagger
-              ).toFixed(4)
-            );
+        : seg.isHorizontalWallBridge
+          ? Number(Math.max(0.02, baseRunY).toFixed(4))
+          : isUpperWallBandFloor
+            ? Number(Math.min(maxCeilingM - 0.08, baseRunY).toFixed(4))
+            : Number(
+                Math.max(
+                  0.02,
+                  segHasFalseCeiling ? baseRunY - stagger : baseRunY + stagger
+                ).toFixed(4)
+              );
     const fromY =
       seg.kind === 'drain_pvc' && (seg.fromZCm ?? 0) <= 2
         ? runY

@@ -619,6 +619,9 @@ function createRouteSegment(params: {
   openings: Opening2D[];
   room?: Room2D;
   roomHasFalseCeiling?: boolean;
+  isHorizontalWallBridge?: boolean;
+  sharedVerticalChannelCm?: number;
+  wallRef?: { roomId: string; wallIndex: number };
   wallGraph?: WallGraph;
   useWallGraph?: boolean;
   avoidRoomTypes?: RoomType[];
@@ -629,9 +632,11 @@ function createRouteSegment(params: {
   toEl?: MepElement2D;
   usesProvisionalOrigin?: boolean;
 }): ComputedRouteSegment {
-  const effectiveRoomHasFT =
-    params.roomHasFalseCeiling ?? (params.routingMode === 'ceiling');
+  const effectiveRoomHasFT = params.isHorizontalWallBridge
+    ? false
+    : (params.roomHasFalseCeiling ?? (params.routingMode === 'ceiling'));
   const isUpperWallBand =
+    !params.isHorizontalWallBridge &&
     !effectiveRoomHasFT &&
     (params.kind === 'elec_c1_lighting' || params.kind === 'elec_c2_sockets');
   const roomCeilingCm = params.room?.ceilingHeightCm ?? 260;
@@ -812,6 +817,9 @@ function createRouteSegment(params: {
     ceilingLegStartIndex,
     isUpperWallBand,
     roomHasFalseCeiling: effectiveRoomHasFT,
+    isHorizontalWallBridge: params.isHorizontalWallBridge,
+    sharedVerticalChannelCm: params.sharedVerticalChannelCm,
+    wallRef: params.wallRef,
     diameterMm: params.diameterMm,
     horizontalMeters: horizontalMeters.toNumber(),
     verticalMeters: verticalMeters.toNumber(),
@@ -838,6 +846,291 @@ function findNearestElement(
     }
   }
   return best;
+}
+
+const BRIDGEABLE_C1_WALL_TYPES: ReadonlySet<MepElementType> = new Set([
+  'switch_1',
+  'switch_2',
+  'double_mixed',
+  'commutator',
+  'pushbutton',
+]);
+
+function resolveElementWallPosition(
+  el: MepElement2D,
+  room?: Room2D
+): { wallIndex: number; distCm: number } | null {
+  if (el.mount !== 'wall') return null;
+  if (el.wallIndex !== undefined && el.distanceFromCornerCm !== undefined) {
+    return { wallIndex: el.wallIndex, distCm: el.distanceFromCornerCm };
+  }
+  if (!room) return null;
+  const proj = findClosestWallProjection(el, room.polygon);
+  if (proj && proj.distanceToWallCm <= 20) {
+    return { wallIndex: proj.wallIndex, distCm: proj.distanceFromCornerCm };
+  }
+  return null;
+}
+
+/**
+ * Valida si dos puntos de la misma pared pueden puentearse en horizontal a la cota `bridgeZCm`
+ * según REBT: puertas/pasos bloquean por debajo de su dintel; ventanas permiten paso por debajo del antepecho.
+ */
+export function canBridgeHorizontallyOnWall(
+  roomId: string,
+  wallIndex: number,
+  distACm: number,
+  distBCm: number,
+  bridgeZCm: number,
+  openings: Opening2D[]
+): boolean {
+  const minD = Math.min(distACm, distBCm);
+  const maxD = Math.max(distACm, distBCm);
+  for (const op of openings) {
+    if (
+      op.roomId !== roomId ||
+      op.wallIndex !== wallIndex ||
+      op.distanceFromCornerCm === undefined
+    ) {
+      continue;
+    }
+    const halfW = op.widthCm / 2;
+    const opStart = op.distanceFromCornerCm - halfW;
+    const opEnd = op.distanceFromCornerCm + halfW;
+    if (opEnd <= minD + 2 || opStart >= maxD - 2) continue;
+
+    if (op.kind === 'door' || op.kind === 'passage') {
+      if (bridgeZCm < op.heightCm + 5) return false;
+    } else if (op.kind === 'window') {
+      const sill = op.sillHeightCm ?? 95;
+      const top = sill + op.heightCm;
+      if (bridgeZCm >= sill - 5 && bridgeZCm <= top + 5) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export interface WallBridgeLink {
+  target: MepElement2D;
+  fromEl?: MepElement2D;
+  isHorizontalBridge: boolean;
+  wallRef?: { roomId: string; wallIndex: number };
+}
+
+/**
+ * Optimiza las derivaciones en pared (enchufes C2 o mecanismos C1 a igual altura sin puertas)
+ * calculando con `Decimal` el árbol mínimo más corto: una única bajada desde franja alta / falso techo
+ * + puenteo horizontal directo entre elementos consecutivos del mismo paño sin obstáculos.
+ */
+export function chainWallMechanismsByShortestPath(params: {
+  targets: MepElement2D[];
+  kind: 'elec_c1_lighting' | 'elec_c2_sockets';
+  hubPos: Point2D;
+  hubZCm: number;
+  hubEl?: MepElement2D;
+  room?: Room2D;
+  routeZCm: number;
+  openings: Opening2D[];
+}): WallBridgeLink[] {
+  const links: WallBridgeLink[] = [];
+  const { room, kind } = params;
+  if (!room || params.targets.length === 0) {
+    return params.targets.map((target) => ({
+      target,
+      fromEl: params.hubEl,
+      isHorizontalBridge: false,
+      wallRef:
+        target.roomId && target.wallIndex !== undefined
+          ? { roomId: target.roomId, wallIndex: target.wallIndex }
+          : undefined,
+    }));
+  }
+
+  const eligibleSet = kind === 'elec_c2_sockets' ? C2_SOCKET_TYPES : BRIDGEABLE_C1_WALL_TYPES;
+  const byWall = new Map<number, Array<{ el: MepElement2D; distCm: number }>>();
+
+  for (const el of params.targets) {
+    const pos = resolveElementWallPosition(el, room);
+    if (!eligibleSet.has(el.type) || el.roomId !== room.id || !pos) {
+      links.push({
+        target: el,
+        fromEl: params.hubEl,
+        isHorizontalBridge: false,
+        wallRef:
+          el.roomId && pos ? { roomId: el.roomId, wallIndex: pos.wallIndex } : undefined,
+      });
+      continue;
+    }
+    const list = byWall.get(pos.wallIndex) ?? [];
+    list.push({ el, distCm: pos.distCm });
+    byWall.set(pos.wallIndex, list);
+  }
+
+  const computeHubDropCostCm = (el: MepElement2D): Decimal => {
+    const horiz = Decimal.abs(new Decimal(el.x).minus(params.hubPos.x)).plus(
+      Decimal.abs(new Decimal(el.y).minus(params.hubPos.y))
+    );
+    const vert = Decimal.abs(new Decimal(params.routeZCm).minus(params.hubZCm)).plus(
+      Decimal.abs(new Decimal(params.routeZCm).minus(el.heightFromFloorCm))
+    );
+    return horiz.plus(vert);
+  };
+
+  for (const [wallIndex, items] of byWall.entries()) {
+    const wallRef = { roomId: room.id, wallIndex };
+    if (items.length < 2) {
+      for (const item of items) {
+        links.push({
+          target: item.el,
+          fromEl: params.hubEl,
+          isHorizontalBridge: false,
+          wallRef,
+        });
+      }
+      continue;
+    }
+
+    // Agrupar por banda de altura (diferencia <= 15 cm, ej. franja 30 cm / encimera 110 cm / 70 cm)
+    const sortedByH = items
+      .slice()
+      .sort((a, b) => a.el.heightFromFloorCm - b.el.heightFromFloorCm);
+    const heightBands: Array<Array<{ el: MepElement2D; distCm: number }>> = [];
+    for (const item of sortedByH) {
+      const currentBand = heightBands[heightBands.length - 1];
+      if (
+        !currentBand ||
+        Math.abs(item.el.heightFromFloorCm - currentBand[0].el.heightFromFloorCm) > 15
+      ) {
+        heightBands.push([item]);
+      } else {
+        currentBand.push(item);
+      }
+    }
+
+    for (const band of heightBands) {
+      if (band.length < 2) {
+        links.push({
+          target: band[0].el,
+          fromEl: params.hubEl,
+          isHorizontalBridge: false,
+          wallRef,
+        });
+        continue;
+      }
+
+      // Ordenar por distancia en pared y partir en segmentos continuos sin huecos bloqueantes
+      const along = band.slice().sort((a, b) => a.distCm - b.distCm);
+      const unobstructedGroups: Array<Array<{ el: MepElement2D; distCm: number }>> = [[along[0]]];
+      for (let i = 1; i < along.length; i += 1) {
+        const prev = along[i - 1];
+        const curr = along[i];
+        const bridgeZ = Math.min(prev.el.heightFromFloorCm, curr.el.heightFromFloorCm);
+        if (
+          canBridgeHorizontallyOnWall(
+            room.id,
+            wallIndex,
+            prev.distCm,
+            curr.distCm,
+            bridgeZ,
+            params.openings
+          )
+        ) {
+          unobstructedGroups[unobstructedGroups.length - 1].push(curr);
+        } else {
+          unobstructedGroups.push([curr]);
+        }
+      }
+
+      for (const group of unobstructedGroups) {
+        if (group.length < 2) {
+          links.push({
+            target: group[0].el,
+            fromEl: params.hubEl,
+            isHorizontalBridge: false,
+            wallRef,
+          });
+          continue;
+        }
+
+        // Árbol mínimo de recubrimiento (Prim con Decimal) sobre { HUB } ∪ group
+        const inTree = new Array<boolean>(group.length).fill(false);
+        let treeCount = 0;
+
+        while (treeCount < group.length) {
+          let bestIdx = -1;
+          let bestFromIdx = -1; // -1 => desde HUB
+          let bestCost = new Decimal(Infinity);
+
+          for (let i = 0; i < group.length; i += 1) {
+            if (inTree[i]) continue;
+            const hubCost = computeHubDropCostCm(group[i].el);
+            if (hubCost.lt(bestCost)) {
+              bestCost = hubCost;
+              bestIdx = i;
+              bestFromIdx = -1;
+            }
+            for (let j = 0; j < group.length; j += 1) {
+              if (!inTree[j]) continue;
+              const bridgeZ = Math.min(
+                group[i].el.heightFromFloorCm,
+                group[j].el.heightFromFloorCm
+              );
+              if (
+                !canBridgeHorizontallyOnWall(
+                  room.id,
+                  wallIndex,
+                  group[j].distCm,
+                  group[i].distCm,
+                  bridgeZ,
+                  params.openings
+                )
+              ) {
+                continue;
+              }
+              const bridgeCost = Decimal.abs(
+                new Decimal(group[i].distCm).minus(group[j].distCm)
+              ).plus(
+                Decimal.abs(
+                  new Decimal(group[i].el.heightFromFloorCm).minus(
+                    group[j].el.heightFromFloorCm
+                  )
+                )
+              );
+              if (bridgeCost.lt(bestCost)) {
+                bestCost = bridgeCost;
+                bestIdx = i;
+                bestFromIdx = j;
+              }
+            }
+          }
+
+          if (bestIdx === -1) break;
+          inTree[bestIdx] = true;
+          treeCount += 1;
+
+          if (bestFromIdx === -1) {
+            links.push({
+              target: group[bestIdx].el,
+              fromEl: params.hubEl,
+              isHorizontalBridge: false,
+              wallRef,
+            });
+          } else {
+            links.push({
+              target: group[bestIdx].el,
+              fromEl: group[bestFromIdx].el,
+              isHorizontalBridge: true,
+              wallRef,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return links;
 }
 
 /**
@@ -883,6 +1176,26 @@ export function computeFloorplanRouting(
   const junctionBoxes = mepElements.filter((el) => el.type === 'junction_box');
   const c1Targets = mepElements.filter((el) => C1_LIGHTING_TYPES.has(el.type));
   const c2Targets = mepElements.filter((el) => C2_SOCKET_TYPES.has(el.type));
+
+  // Detectar pares Interruptor C1 + Enchufe C2 en la misma columna de pared (<= 25 cm) para roza vertical compartida
+  const findSharedVerticalChannelCm = (el: MepElement2D): number | undefined => {
+    const elRoom = el.roomId ? roomById.get(el.roomId) : undefined;
+    const pos = resolveElementWallPosition(el, elRoom);
+    if (!pos || !el.roomId) return undefined;
+    const oppositePool = C1_LIGHTING_TYPES.has(el.type) ? c2Targets : c1Targets;
+    for (const other of oppositePool) {
+      if (other.roomId !== el.roomId) continue;
+      const otherPos = resolveElementWallPosition(other, elRoom);
+      if (
+        otherPos &&
+        otherPos.wallIndex === pos.wallIndex &&
+        Math.abs(otherPos.distCm - pos.distCm) <= 25
+      ) {
+        return roundCm(pos.distCm);
+      }
+    }
+    return undefined;
+  };
 
   const getElecGraphDist = (
     aPos: Point2D,
@@ -1187,67 +1500,139 @@ export function computeFloorplanRouting(
         );
       }
 
-      // 1C. Derivaciones en estrella desde esta REG hacia cada mecanismo/luminaria asignado
-      for (const target of regC1Loads.get(jb.id) ?? []) {
-        const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+      // 1C. Derivaciones optimizadas (camino más corto REBT con puenteo horizontal cuando ahorra bajadas)
+      const c1GroupList = regC1Loads.get(jb.id) ?? [];
+      const c1ByRoom = new Map<string, MepElement2D[]>();
+      for (const t of c1GroupList) {
+        const rk = t.roomId ?? '__none__';
+        const arr = c1ByRoom.get(rk) ?? [];
+        arr.push(t);
+        c1ByRoom.set(rk, arr);
+      }
+      for (const [rk, rTargets] of c1ByRoom.entries()) {
+        const targetRoom = rk !== '__none__' ? roomById.get(rk) : undefined;
         const targetRoomHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
         const sameTargetRoom =
-          jb.roomId && jb.roomId === target.roomId ? targetRoom : undefined;
-        segments.push(
-          createRouteSegment({
-            id: `elec-c1-${target.id}`,
-            trade: 'electricidad',
-            kind: 'elec_c1_lighting',
-            label: `C1 Alumbrado → ${target.label || target.type}`,
-            fromPos: { x: jb.x, y: jb.y },
-            toPos: { x: target.x, y: target.y },
-            fromZCm: jb.heightFromFloorCm,
-            toZCm: target.heightFromFloorCm,
-            routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
-            routingMode: targetRoomHasFT ? 'ceiling' : 'floor',
-            roomHasFalseCeiling: targetRoomHasFT,
-            contingencyPercent: safeContingency,
-            parallelOffsetCm: sameTargetRoom ? 3 : -3,
-            openings,
-            room: sameTargetRoom,
-            wallGraph,
-            useWallGraph: !targetRoomHasFT,
-            fromEl: jb,
-            toEl: target,
-            usesProvisionalOrigin: cgmpProvisional,
-          })
-        );
+          jb.roomId && jb.roomId === targetRoom?.id ? targetRoom : undefined;
+        const routeZC1 = getRouteElevationCm(targetRoom?.id, 'elec_c1_lighting');
+        const c1Links = chainWallMechanismsByShortestPath({
+          targets: rTargets,
+          kind: 'elec_c1_lighting',
+          hubPos: { x: jb.x, y: jb.y },
+          hubZCm: jb.heightFromFloorCm,
+          hubEl: jb,
+          room: sameTargetRoom,
+          routeZCm: routeZC1,
+          openings,
+        });
+
+        for (const link of c1Links) {
+          const { target, fromEl, isHorizontalBridge, wallRef } = link;
+          const originEl = fromEl ?? jb;
+          const bridgeZ = Math.min(originEl.heightFromFloorCm, target.heightFromFloorCm);
+          segments.push(
+            createRouteSegment({
+              id: `elec-c1-${target.id}`,
+              trade: 'electricidad',
+              kind: 'elec_c1_lighting',
+              label: isHorizontalBridge
+                ? `C1 Puenteo pared → ${target.label || target.type}`
+                : `C1 Alumbrado → ${target.label || target.type}`,
+              fromPos: { x: originEl.x, y: originEl.y },
+              toPos: { x: target.x, y: target.y },
+              fromZCm: originEl.heightFromFloorCm,
+              toZCm: target.heightFromFloorCm,
+              routeZCm: isHorizontalBridge ? bridgeZ : routeZC1,
+              routingMode: isHorizontalBridge
+                ? 'floor'
+                : targetRoomHasFT
+                  ? 'ceiling'
+                  : 'floor',
+              roomHasFalseCeiling: isHorizontalBridge ? false : targetRoomHasFT,
+              isHorizontalWallBridge: isHorizontalBridge,
+              sharedVerticalChannelCm: isHorizontalBridge
+                ? undefined
+                : findSharedVerticalChannelCm(target),
+              wallRef,
+              contingencyPercent: safeContingency,
+              parallelOffsetCm: sameTargetRoom ? 3 : -3,
+              openings,
+              room: sameTargetRoom,
+              wallGraph,
+              useWallGraph: !isHorizontalBridge && !targetRoomHasFT,
+              fromEl: originEl,
+              toEl: target,
+              usesProvisionalOrigin: cgmpProvisional,
+            })
+          );
+        }
       }
 
-      for (const target of regC2Loads.get(jb.id) ?? []) {
-        const targetRoom = target.roomId ? roomById.get(target.roomId) : undefined;
+      const c2GroupList = regC2Loads.get(jb.id) ?? [];
+      const c2ByRoom = new Map<string, MepElement2D[]>();
+      for (const t of c2GroupList) {
+        const rk = t.roomId ?? '__none__';
+        const arr = c2ByRoom.get(rk) ?? [];
+        arr.push(t);
+        c2ByRoom.set(rk, arr);
+      }
+      for (const [rk, rTargets] of c2ByRoom.entries()) {
+        const targetRoom = rk !== '__none__' ? roomById.get(rk) : undefined;
         const targetRoomHasFT = resolveRoomHasFalseCeiling(targetRoom, floor);
         const sameTargetRoom =
-          jb.roomId && jb.roomId === target.roomId ? targetRoom : undefined;
-        segments.push(
-          createRouteSegment({
-            id: `elec-c2-${target.id}`,
-            trade: 'electricidad',
-            kind: 'elec_c2_sockets',
-            label: `C2 Tomas → ${target.label || target.type}`,
-            fromPos: { x: jb.x, y: jb.y },
-            toPos: { x: target.x, y: target.y },
-            fromZCm: jb.heightFromFloorCm,
-            toZCm: target.heightFromFloorCm,
-            routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
-            routingMode: targetRoomHasFT ? 'ceiling' : 'floor',
-            roomHasFalseCeiling: targetRoomHasFT,
-            contingencyPercent: safeContingency,
-            parallelOffsetCm: sameTargetRoom ? 5 : 3,
-            openings,
-            room: sameTargetRoom,
-            wallGraph,
-            useWallGraph: !targetRoomHasFT,
-            fromEl: jb,
-            toEl: target,
-            usesProvisionalOrigin: cgmpProvisional,
-          })
-        );
+          jb.roomId && jb.roomId === targetRoom?.id ? targetRoom : undefined;
+        const routeZC2 = getRouteElevationCm(targetRoom?.id, 'elec_c2_sockets');
+        const c2Links = chainWallMechanismsByShortestPath({
+          targets: rTargets,
+          kind: 'elec_c2_sockets',
+          hubPos: { x: jb.x, y: jb.y },
+          hubZCm: jb.heightFromFloorCm,
+          hubEl: jb,
+          room: sameTargetRoom,
+          routeZCm: routeZC2,
+          openings,
+        });
+
+        for (const link of c2Links) {
+          const { target, fromEl, isHorizontalBridge, wallRef } = link;
+          const originEl = fromEl ?? jb;
+          const bridgeZ = Math.min(originEl.heightFromFloorCm, target.heightFromFloorCm);
+          segments.push(
+            createRouteSegment({
+              id: `elec-c2-${target.id}`,
+              trade: 'electricidad',
+              kind: 'elec_c2_sockets',
+              label: isHorizontalBridge
+                ? `C2 Puenteo pared → ${target.label || target.type}`
+                : `C2 Tomas → ${target.label || target.type}`,
+              fromPos: { x: originEl.x, y: originEl.y },
+              toPos: { x: target.x, y: target.y },
+              fromZCm: originEl.heightFromFloorCm,
+              toZCm: target.heightFromFloorCm,
+              routeZCm: isHorizontalBridge ? bridgeZ : routeZC2,
+              routingMode: isHorizontalBridge
+                ? 'floor'
+                : targetRoomHasFT
+                  ? 'ceiling'
+                  : 'floor',
+              roomHasFalseCeiling: isHorizontalBridge ? false : targetRoomHasFT,
+              isHorizontalWallBridge: isHorizontalBridge,
+              sharedVerticalChannelCm: isHorizontalBridge
+                ? undefined
+                : findSharedVerticalChannelCm(target),
+              wallRef,
+              contingencyPercent: safeContingency,
+              parallelOffsetCm: sameTargetRoom ? 5 : 3,
+              openings,
+              room: sameTargetRoom,
+              wallGraph,
+              useWallGraph: !isHorizontalBridge && !targetRoomHasFT,
+              fromEl: originEl,
+              toEl: target,
+              usesProvisionalOrigin: cgmpProvisional,
+            })
+          );
+        }
       }
     }
   } else {
@@ -1406,52 +1791,96 @@ export function computeFloorplanRouting(
         );
       }
 
-      for (const target of roomC1) {
+      const c1Links = chainWallMechanismsByShortestPath({
+        targets: roomC1,
+        kind: 'elec_c1_lighting',
+        hubPos,
+        hubZCm,
+        room,
+        routeZCm: routeZCmC1,
+        openings,
+      });
+
+      for (const link of c1Links) {
+        const { target, fromEl, isHorizontalBridge, wallRef } = link;
+        const originPos = fromEl ? { x: fromEl.x, y: fromEl.y } : hubPos;
+        const originZCm = fromEl ? fromEl.heightFromFloorCm : hubZCm;
+        const bridgeZ = Math.min(originZCm, target.heightFromFloorCm);
         segments.push(
           createRouteSegment({
             id: `elec-c1-${target.id}`,
             trade: 'electricidad',
             kind: 'elec_c1_lighting',
-            label: `C1 Alumbrado → ${target.label || target.type}`,
-            fromPos: hubPos,
+            label: isHorizontalBridge
+              ? `C1 Puenteo pared → ${target.label || target.type}`
+              : `C1 Alumbrado → ${target.label || target.type}`,
+            fromPos: originPos,
             toPos: { x: target.x, y: target.y },
-            fromZCm: hubZCm,
+            fromZCm: originZCm,
             toZCm: target.heightFromFloorCm,
-            routeZCm: getRouteElevationCm(target.roomId, 'elec_c1_lighting'),
-            routingMode: effectiveMode,
-            roomHasFalseCeiling: roomHasFT,
+            routeZCm: isHorizontalBridge ? bridgeZ : routeZCmC1,
+            routingMode: isHorizontalBridge ? 'floor' : effectiveMode,
+            roomHasFalseCeiling: isHorizontalBridge ? false : roomHasFT,
+            isHorizontalWallBridge: isHorizontalBridge,
+            sharedVerticalChannelCm: isHorizontalBridge
+              ? undefined
+              : findSharedVerticalChannelCm(target),
+            wallRef,
             contingencyPercent: safeContingency,
             parallelOffsetCm: room ? 3 : -3,
             openings,
             room,
             wallGraph,
-            useWallGraph: !roomHasFT,
+            useWallGraph: !isHorizontalBridge && !roomHasFT,
+            fromEl,
             toEl: target,
             usesProvisionalOrigin: hubProvisional,
           })
         );
       }
 
-      for (const target of roomC2) {
+      const c2Links = chainWallMechanismsByShortestPath({
+        targets: roomC2,
+        kind: 'elec_c2_sockets',
+        hubPos,
+        hubZCm,
+        room,
+        routeZCm: routeZCmC2,
+        openings,
+      });
+
+      for (const link of c2Links) {
+        const { target, fromEl, isHorizontalBridge, wallRef } = link;
+        const originPos = fromEl ? { x: fromEl.x, y: fromEl.y } : hubPos;
+        const originZCm = fromEl ? fromEl.heightFromFloorCm : hubZCm;
+        const bridgeZ = Math.min(originZCm, target.heightFromFloorCm);
         segments.push(
           createRouteSegment({
             id: `elec-c2-${target.id}`,
             trade: 'electricidad',
             kind: 'elec_c2_sockets',
-            label: `C2 Tomas → ${target.label || target.type}`,
-            fromPos: hubPos,
+            label: isHorizontalBridge
+              ? `C2 Puenteo pared → ${target.label || target.type}`
+              : `C2 Tomas → ${target.label || target.type}`,
+            fromPos: originPos,
             toPos: { x: target.x, y: target.y },
-            fromZCm: hubZCm,
+            fromZCm: originZCm,
             toZCm: target.heightFromFloorCm,
-            routeZCm: getRouteElevationCm(target.roomId, 'elec_c2_sockets'),
-            routingMode: effectiveMode,
-            roomHasFalseCeiling: roomHasFT,
+            routeZCm: isHorizontalBridge ? bridgeZ : routeZCmC2,
+            routingMode: isHorizontalBridge ? 'floor' : effectiveMode,
+            roomHasFalseCeiling: isHorizontalBridge ? false : roomHasFT,
+            isHorizontalWallBridge: isHorizontalBridge,
+            sharedVerticalChannelCm: isHorizontalBridge
+              ? undefined
+              : findSharedVerticalChannelCm(target),
+            wallRef,
             contingencyPercent: safeContingency,
             parallelOffsetCm: room ? 5 : 3,
             openings,
             room,
             wallGraph,
-            useWallGraph: !roomHasFT,
+            useWallGraph: !isHorizontalBridge && !roomHasFT,
+            fromEl,
             toEl: target,
             usesProvisionalOrigin: hubProvisional,
           })

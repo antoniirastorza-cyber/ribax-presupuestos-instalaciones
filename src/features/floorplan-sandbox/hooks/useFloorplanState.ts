@@ -861,7 +861,7 @@ export function useFloorplanState() {
       };
       commit((prev) => ({
         ...prev,
-        snapshots: [nextItem, ...(prev.snapshots ?? [])].slice(0, 6),
+        snapshots: [nextItem, ...(prev.snapshots ?? [])].slice(0, 20),
       }));
       return nextItem;
     },
