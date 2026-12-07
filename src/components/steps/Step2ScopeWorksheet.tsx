@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Layers,
   Plus,
@@ -22,6 +22,7 @@ import {
   Eye,
   EyeOff,
   Wrench,
+  Box,
 } from 'lucide-react';
 import type {
   Estimate,
@@ -31,7 +32,9 @@ import type {
   BreakdownComponent,
   EconomicResource,
   ParametricAssembly,
+  MeasurementWorkspaceMode,
 } from '../../types/domain';
+import type { FloorplanProject } from '../../features/floorplan-sandbox/types/floorplan';
 import { formatCurrency } from '../../lib/math/money';
 import { recalculateEstimateFinancials } from '../../lib/math/pricing-ladder';
 import {
@@ -43,7 +46,20 @@ import {
   expandParametricAssembly,
 } from '../../lib/math/assembly-expansion';
 import { LocalMaterialRepository } from '../../services/storage/local-repository';
+import {
+  LocalAdminSettingsService,
+  type AdminSettings,
+} from '../../services/storage/admin-settings';
 import { getBuildingLocations } from '../../lib/configurator/building-structure';
+import {
+  hasStandaloneSandboxDraft,
+  loadStandaloneSandboxDraft,
+  syncBuildingLevelsToFloorplan,
+} from '../../lib/integrations/floorplan-level-sync';
+import {
+  syncFloorplanToEstimate,
+  type FloorplanSyncMode,
+} from '../../lib/integrations/floorplan-to-estimate-bridge';
 import { TariffImporterModal } from '../modals/TariffImporterModal';
 import {
   ImportMeasurementDocModal,
@@ -57,20 +73,27 @@ import { MachineryMeansModal } from '../modals/MachineryMeansModal';
 import { CgmpSelectorModal } from '../modals/CgmpSelectorModal';
 import { VoiceDictationButton } from '../common/VoiceDictationButton';
 
+const FloorplanSandboxApp = lazy(
+  () => import('../../features/floorplan-sandbox/FloorplanSandboxApp')
+);
+
 interface Step2Props {
   estimate: Estimate;
   onUpdateEstimate: (updater: (prev: Estimate) => Estimate) => void;
   onNextStep: () => void;
   onPrevStep: () => void;
+  adminSettingsRefreshKey?: number;
 }
 
 const materialRepo = new LocalMaterialRepository();
+const adminSettingsService = new LocalAdminSettingsService();
 
 export function Step2ScopeWorksheet({
   estimate,
   onUpdateEstimate,
   onNextStep,
   onPrevStep,
+  adminSettingsRefreshKey = 0,
 }: Step2Props) {
   // UI states
   const [viewMode, setViewMode] = useState<'chapters' | 'zones'>('chapters');
@@ -109,6 +132,131 @@ export function Step2ScopeWorksheet({
     chapterCode: string;
   } | null>(null);
   const [importNotification, setImportNotification] = useState<string | null>(null);
+  const [floorplanSyncNotice, setFloorplanSyncNotice] = useState<string | null>(null);
+  const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>(undefined);
+  const [standaloneDraftAvailable, setStandaloneDraftAvailable] = useState(false);
+  const [isFloorplanMaximized, setIsFloorplanMaximized] = useState(false);
+
+  const activeWorkspaceMode: MeasurementWorkspaceMode =
+    estimate.activeMeasurementMode ?? 'modeA';
+
+  useEffect(() => {
+    let active = true;
+    adminSettingsService
+      .getAdminSettings()
+      .then((settings) => {
+        if (active) setAdminSettings(settings);
+      })
+      .catch(() => {
+        // noop
+      });
+    return () => {
+      active = false;
+    };
+  }, [adminSettingsRefreshKey]);
+
+  useEffect(() => {
+    let active = true;
+    hasStandaloneSandboxDraft()
+      .then((hasDraft) => {
+        if (active) setStandaloneDraftAvailable(hasDraft);
+      })
+      .catch(() => {
+        // noop
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const ensureSyncedFloorplanProject = useMemo(
+    () => syncBuildingLevelsToFloorplan(estimate, estimate.floorplanProject),
+    [estimate]
+  );
+
+  useEffect(() => {
+    if (activeWorkspaceMode !== 'modeB') return;
+    if (estimate.floorplanProject === ensureSyncedFloorplanProject) return;
+    onUpdateEstimate((prev) => ({
+      ...prev,
+      floorplanProject: syncBuildingLevelsToFloorplan(prev, prev.floorplanProject),
+    }));
+  }, [
+    activeWorkspaceMode,
+    ensureSyncedFloorplanProject,
+    estimate.floorplanProject,
+    onUpdateEstimate,
+  ]);
+
+  const handleSwitchWorkspaceMode = useCallback(
+    (nextMode: MeasurementWorkspaceMode) => {
+      if (nextMode === 'modeB') {
+        onUpdateEstimate((prev) => ({
+          ...prev,
+          activeMeasurementMode: 'modeB',
+          floorplanProject: syncBuildingLevelsToFloorplan(prev, prev.floorplanProject),
+        }));
+      } else {
+        setIsFloorplanMaximized(false);
+        onUpdateEstimate((prev) => ({
+          ...prev,
+          activeMeasurementMode: 'modeA',
+        }));
+      }
+    },
+    [onUpdateEstimate]
+  );
+
+  const handleFloorplanProjectChange = useCallback(
+    (nextProject: FloorplanProject) => {
+      onUpdateEstimate((prev) => ({
+        ...prev,
+        floorplanProject: nextProject,
+      }));
+    },
+    [onUpdateEstimate]
+  );
+
+  const handleImportStandaloneDraft = useCallback(async () => {
+    const draft = await loadStandaloneSandboxDraft();
+    if (!draft) return;
+    onUpdateEstimate((prev) => ({
+      ...prev,
+      floorplanProject: syncBuildingLevelsToFloorplan(prev, {
+        ...draft,
+        name: prev.project.title?.trim() || draft.name,
+      }),
+    }));
+    setFloorplanSyncNotice(
+      `Borrador del Sandbox local importado (${draft.rooms.length} estancias, ${draft.mepElements.length} elementos MEP). Pulsa "Volcar al Presupuesto" para generar las partidas.`
+    );
+  }, [onUpdateEstimate]);
+
+  const handleSyncFloorplanToEstimate = useCallback(
+    (projectToSync: FloorplanProject, mode: FloorplanSyncMode) => {
+      let summaryItems = 0;
+      let summaryArea = 0;
+      let summaryReplaced = 0;
+
+      onUpdateEstimate((prev) => {
+        const res = syncFloorplanToEstimate(prev, projectToSync, {
+          mode,
+          adminContext: adminSettings,
+        });
+        summaryItems = res.summary.itemsGenerated;
+        summaryArea = res.summary.totalAreaM2;
+        summaryReplaced = res.summary.replacedFloorplanItems;
+        return res.estimate;
+      });
+
+      setFloorplanSyncNotice(
+        `Sincronización completada: ${summaryItems} partida(s) calculadas sobre ${summaryArea} m² (${
+          summaryReplaced > 0 ? `${summaryReplaced} partidas del plano actualizadas` : 'tarifas Admin aplicadas'
+        }).`
+      );
+    },
+    [adminSettings, onUpdateEstimate]
+  );
 
   // Modal for inserting a Parametric Assembly Kit
   const [selectedAssembly, setSelectedAssembly] = useState<ParametricAssembly | null>(null);
@@ -585,32 +733,34 @@ export function Step2ScopeWorksheet({
 
           {/* Acciones principales a la derecha */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowAmounts((prev) => !prev)}
-              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors shadow-2xs ${
-                !showAmounts
-                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-400 font-bold'
-                  : 'border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground'
-              }`}
-              title={
-                showAmounts
-                  ? 'Activar modo toma de datos / piezas en obra (ocultar importes en €)'
-                  : 'Mostrar importes económicos en €'
-              }
-            >
-              {!showAmounts ? (
-                <>
-                  <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                  <span>Modo: Solo Mediciones</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="w-4 h-4" />
-                  <span>Mostrar Importes (€)</span>
-                </>
-              )}
-            </button>
+            {activeWorkspaceMode === 'modeA' && (
+              <button
+                type="button"
+                onClick={() => setShowAmounts((prev) => !prev)}
+                className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors shadow-2xs ${
+                  !showAmounts
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-400 font-bold'
+                    : 'border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground'
+                }`}
+                title={
+                  showAmounts
+                    ? 'Activar modo toma de datos / piezas en obra (ocultar importes en €)'
+                    : 'Mostrar importes económicos en €'
+                }
+              >
+                {!showAmounts ? (
+                  <>
+                    <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                    <span>Modo: Solo Mediciones</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-4 h-4" />
+                    <span>Mostrar Importes (€)</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -623,8 +773,59 @@ export function Step2ScopeWorksheet({
           </div>
         </div>
 
-        {/* Nivel 2: Herramientas auxiliares limpiamente envueltas */}
-        <div className="pt-3 border-t border-border/70 flex flex-wrap items-center gap-2 min-w-0">
+        {/* Selector de Modo de Medición (Modo A vs Modo B 2D/3D) */}
+        <div className="pt-3 border-t border-border/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+          <div className="inline-flex flex-wrap p-1 rounded-xl bg-muted/50 border border-border gap-1 max-w-full">
+            <button
+              type="button"
+              onClick={() => handleSwitchWorkspaceMode('modeA')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                activeWorkspaceMode === 'modeA'
+                  ? 'bg-card text-foreground shadow-xs border border-border'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-primary" />
+              <span>Modo A · Medición Rápida y Capítulos</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchWorkspaceMode('modeB')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                activeWorkspaceMode === 'modeB'
+                  ? 'bg-primary text-primary-foreground shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" />
+              <span>Modo B · Plano 2D / 3D y Alzados</span>
+              {(estimate.floorplanProject?.rooms.length ?? 0) > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                    activeWorkspaceMode === 'modeB'
+                      ? 'bg-primary-foreground/20 text-primary-foreground'
+                      : 'bg-primary/15 text-primary'
+                  }`}
+                >
+                  {estimate.floorplanProject?.rooms.length} est.
+                </span>
+              )}
+            </button>
+          </div>
+
+          {estimate.floorplanLastSyncedAt && (
+            <span className="text-[11px] text-muted-foreground">
+              Último volcado plano:{' '}
+              <strong className="text-foreground">
+                {new Date(estimate.floorplanLastSyncedAt).toLocaleString('es-ES')}
+              </strong>
+            </span>
+          )}
+        </div>
+
+        {/* Nivel 2: Herramientas auxiliares limpiamente envueltas (solo en Modo A) */}
+        {activeWorkspaceMode === 'modeA' && (
+          <div className="pt-3 border-t border-border/70 flex flex-wrap items-center gap-2 min-w-0">
           {/* Botón Importar Medición (Excel / PDF) */}
           <button
             type="button"
@@ -689,8 +890,73 @@ export function Step2ScopeWorksheet({
               </span>
             </button>
           )}
-        </div>
+          </div>
+        )}
       </div>
+
+      {/* Notificación de volcado desde Plano 2D/3D (Modo B) */}
+      {floorplanSyncNotice && (
+        <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="w-5 h-5 shrink-0" />
+            <span>{floorplanSyncNotice}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {activeWorkspaceMode === 'modeB' && (
+              <button
+                type="button"
+                onClick={() => handleSwitchWorkspaceMode('modeA')}
+                className="px-3 py-1.5 rounded-lg border border-emerald-600/30 bg-card text-foreground text-xs font-semibold hover:bg-muted"
+              >
+                Revisar partidas en Modo A
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onNextStep}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
+            >
+              Ir al Paso 3: Márgenes
+            </button>
+            <button
+              type="button"
+              onClick={() => setFloorplanSyncNotice(null)}
+              className="text-xs hover:underline font-semibold px-1"
+            >
+              Cerrar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODO B: EDITOR EMBEBIDO 2D / 3D Y ALZADOS DE REPLANTEO */}
+      {activeWorkspaceMode === 'modeB' && (
+        <Suspense
+          fallback={
+            <div className="h-[620px] rounded-xl border border-border bg-card flex flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+              <Box className="w-7 h-7 text-primary animate-pulse" />
+              <span>Cargando Editor 2D / Visor 3D Rayos X y Alzados...</span>
+            </div>
+          }
+        >
+          <FloorplanSandboxApp
+            embedded
+            initialProject={ensureSyncedFloorplanProject}
+            onProjectChange={handleFloorplanProjectChange}
+            onSyncToEstimate={handleSyncFloorplanToEstimate}
+            onSwitchToModeA={() => handleSwitchWorkspaceMode('modeA')}
+            onProceedToStep3={onNextStep}
+            hasStandaloneDraft={standaloneDraftAvailable}
+            onImportStandaloneDraft={handleImportStandaloneDraft}
+            lastSyncedAt={estimate.floorplanLastSyncedAt}
+            isMaximized={isFloorplanMaximized}
+            onToggleMaximize={() => setIsFloorplanMaximized((prev) => !prev)}
+          />
+        </Suspense>
+      )}
+
+      {activeWorkspaceMode === 'modeA' && (
+        <>
 
       {/* Alerta de notificación de importación */}
       {importNotification && (
@@ -1417,6 +1683,12 @@ export function Step2ScopeWorksheet({
                                           </span>
                                         )}
 
+                                        {item.sourceOrigin === 'floorplan' && (
+                                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-primary/10 text-primary border border-primary/25 font-semibold">
+                                            Plano 2D/3D
+                                          </span>
+                                        )}
+
                                         {/* Descripción de la partida */}
                                         <div className="flex-1 flex items-center gap-1 w-full">
                                           <input
@@ -1596,6 +1868,11 @@ export function Step2ScopeWorksheet({
                               <span className="text-[10px] px-2 py-0.5 rounded-full uppercase font-bold bg-primary/10 text-primary">
                                 {item.discipline}
                               </span>
+                              {item.sourceOrigin === 'floorplan' && (
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-semibold">
+                                  Plano 2D/3D
+                                </span>
+                              )}
                               <span className="text-[10px] text-muted-foreground">({chapterName})</span>
                             </div>
                             {item.description && (
@@ -1636,6 +1913,8 @@ export function Step2ScopeWorksheet({
             })
           )}
         </div>
+      )}
+        </>
       )}
 
       {/* Botones de Navegación Inferiores */}

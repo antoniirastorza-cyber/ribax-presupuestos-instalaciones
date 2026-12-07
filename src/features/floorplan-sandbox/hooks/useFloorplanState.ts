@@ -53,13 +53,20 @@ export interface FloorplanHistoryState {
   future: FloorplanProject[];
 }
 
-export function useFloorplanState() {
+export interface UseFloorplanStateOptions {
+  embedded?: boolean;
+  initialProject?: FloorplanProject;
+  onProjectChange?: (project: FloorplanProject) => void;
+}
+
+export function useFloorplanState(options?: UseFloorplanStateOptions) {
+  const isEmbedded = Boolean(options?.embedded);
   const [history, setHistory] = useState<FloorplanHistoryState>(() => ({
     past: [],
-    present: createEmptyFloorplanProject(),
+    present: options?.initialProject ?? createEmptyFloorplanProject(),
     future: [],
   }));
-  const [hydrated, setHydrated] = useState(false);
+  const [hydrated, setHydrated] = useState(isEmbedded);
   const [selection, setSelection] = useState<EditorSelection>(null);
   const [toolMode, setToolMode] = useState<EditorToolMode>({ kind: 'select' });
   const [snapCm, setSnapCm] = useState<SnapMode>(5);
@@ -80,8 +87,19 @@ export function useFloorplanState() {
 
   const saveTimerRef = useRef<number | null>(null);
   const dragBeforeProjectRef = useRef<FloorplanProject | null>(null);
+  const onProjectChangeRef = useRef(options?.onProjectChange);
+  useEffect(() => {
+    onProjectChangeRef.current = options?.onProjectChange;
+  }, [options?.onProjectChange]);
+  const lastEmittedProjectRef = useRef<FloorplanProject | null>(
+    options?.initialProject ?? null
+  );
+  const skipNextEmitRef = useRef(true);
 
   useEffect(() => {
+    if (isEmbedded) {
+      return;
+    }
     let active = true;
     loadFloorplanProject().then((loaded) => {
       if (!active) return;
@@ -91,22 +109,53 @@ export function useFloorplanState() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isEmbedded]);
+
+  // En modo embebido: sincronizar cambios externos (ej. importar borrador o nuevas plantas del Paso 1)
+  useEffect(() => {
+    if (!isEmbedded || !options?.initialProject) return;
+    const incoming = options.initialProject;
+    if (incoming === lastEmittedProjectRef.current) return;
+    skipNextEmitRef.current = true;
+    lastEmittedProjectRef.current = incoming;
+    setHistory((prev) => {
+      const resetHistory = prev.present.id !== incoming.id;
+      return {
+        past: resetHistory ? [] : prev.past,
+        present: incoming,
+        future: resetHistory ? [] : prev.future,
+      };
+    });
+    setSelection(null);
+  }, [isEmbedded, options?.initialProject]);
 
   useEffect(() => {
     if (!hydrated) return;
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
     }
-    saveTimerRef.current = window.setTimeout(() => {
-      void saveFloorplanProject(history.present);
-    }, 250);
+
+    if (isEmbedded) {
+      if (skipNextEmitRef.current) {
+        skipNextEmitRef.current = false;
+        return;
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        lastEmittedProjectRef.current = history.present;
+        onProjectChangeRef.current?.(history.present);
+      }, 150);
+    } else {
+      saveTimerRef.current = window.setTimeout(() => {
+        void saveFloorplanProject(history.present);
+      }, 250);
+    }
+
     return () => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
       }
     };
-  }, [history.present, hydrated]);
+  }, [history.present, hydrated, isEmbedded]);
 
   const commit = useCallback(
     (updater: (prev: FloorplanProject) => FloorplanProject) => {

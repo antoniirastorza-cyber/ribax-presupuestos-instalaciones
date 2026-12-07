@@ -3,8 +3,16 @@
  * Standards: Spain Electrical (REBT), Plumbing (CTE DB-HS 4/5), HVAC (RITE)
  */
 
+import type { FloorplanProject } from '../features/floorplan-sandbox/types/floorplan';
+
 export type Discipline = 'electricidad' | 'fontaneria' | 'climatizacion' | 'general';
 export type MechanismGama = 'baja' | 'media' | 'alta';
+export type LineItemSourceOrigin =
+  | 'manual'
+  | 'room_configurator'
+  | 'measurement_import'
+  | 'floorplan';
+export type MeasurementWorkspaceMode = 'modeA' | 'modeB';
 
 export interface RoomDimensions {
   areaM2?: number;
@@ -117,6 +125,7 @@ export interface LineItem {
   locationPath?: string; // Ruta completa: ej. "Planta 1ª › Piso 1ºA › Cocina"
   mechanismGama?: MechanismGama; // Gama de mecanismos (baja, media, alta)
   roomDimensions?: RoomDimensions; // Dimensiones y potencia térmica de la estancia
+  sourceOrigin?: LineItemSourceOrigin; // Trazabilidad de origen de la partida (Modo A, importador o Modo B 2D/3D)
 }
 
 export interface Chapter {
@@ -297,4 +306,7 @@ export interface Estimate {
   financials: FinancialLadder;
   legalTerms?: LegalTerms;
   technicalAudit?: TechnicalAuditState;
+  activeMeasurementMode?: MeasurementWorkspaceMode;
+  floorplanProject?: FloorplanProject;
+  floorplanLastSyncedAt?: string;
 }

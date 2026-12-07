@@ -81,6 +81,10 @@ export function Step5PdfExport({
     useState<ClientPdfGrouping>('chapter');
   const [clientPriceDetail, setClientPriceDetail] =
     useState<ClientPdfPriceDetail>('detailed');
+  const [includeClientFloorplanViews, setIncludeClientFloorplanViews] =
+    useState(true);
+  const [includeClientElevations, setIncludeClientElevations] =
+    useState(false);
 
   // Confirmación explícita para emitir borradores cuando hay críticos en Paso 4
   const [allowDraftWithCriticals, setAllowDraftWithCriticals] = useState(false);
@@ -154,17 +158,35 @@ export function Step5PdfExport({
     [estimate]
   );
 
+  const planSnapshots = useMemo(
+    () => estimate.floorplanProject?.snapshots ?? [],
+    [estimate.floorplanProject?.snapshots]
+  );
+  const plan2d3dCount = useMemo(
+    () => planSnapshots.filter((s) => s.mode === '2d' || s.mode === '3d').length,
+    [planSnapshots]
+  );
+  const planElevationCount = useMemo(
+    () => planSnapshots.filter((s) => s.mode === 'elevation').length,
+    [planSnapshots]
+  );
+
   const clientOptions: ClientPdfOptions = useMemo(
     () => ({
       groupBy: clientGrouping,
       priceDetail: clientPriceDetail,
       includeDraftWatermark: !auditReport.isReadyForPdf,
+      includeFloorplanViews: includeClientFloorplanViews && planSnapshots.length > 0,
+      includeElevationViewsInClient: includeClientElevations,
       scenarioOverride: contingencyPct > 0 ? selectedScenario : undefined,
     }),
     [
       clientGrouping,
       clientPriceDetail,
       auditReport.isReadyForPdf,
+      includeClientFloorplanViews,
+      includeClientElevations,
+      planSnapshots.length,
       contingencyPct,
       selectedScenario,
     ]
@@ -701,6 +723,35 @@ export function Step5PdfExport({
                   </button>
                 </div>
               </div>
+
+              {planSnapshots.length > 0 && (
+                <div className="p-2.5 rounded-lg border border-primary/25 bg-primary/5 space-y-2">
+                  <label className="flex items-start gap-2 text-xs font-semibold text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeClientFloorplanViews}
+                      onChange={(e) => setIncludeClientFloorplanViews(e.target.checked)}
+                      className="mt-0.5 w-3.5 h-3.5 accent-primary cursor-pointer"
+                    />
+                    <span>
+                      Incluir vistas 2D / 3D del plano en el PDF del Cliente ({plan2d3dCount})
+                    </span>
+                  </label>
+                  {includeClientFloorplanViews && planElevationCount > 0 && (
+                    <label className="flex items-start gap-2 pl-5 text-[11px] text-muted-foreground cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeClientElevations}
+                        onChange={(e) => setIncludeClientElevations(e.target.checked)}
+                        className="mt-0.5 w-3.5 h-3.5 accent-primary cursor-pointer"
+                      />
+                      <span>
+                        Incluir también alzados de pared ({planElevationCount}) (por defecto van solo en Hoja de Obra)
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -873,6 +924,12 @@ export function Step5PdfExport({
               <span>
                 0 importes en euros · Incluye casillas de control de ejecución y firma del técnico.
               </span>
+              {workOrderPreviewData.floorplanAnnex && (
+                <span className="block pt-1 font-semibold text-emerald-800 dark:text-emerald-300">
+                  + Anexo Gráfico de Obra: {workOrderPreviewData.floorplanAnnex.snapshots.length} captura(s) PNG y{' '}
+                  {workOrderPreviewData.floorplanAnnex.wallStakeoutRows.length} cota(s) de replanteo pared por pared.
+                </span>
+              )}
             </div>
           </div>
 

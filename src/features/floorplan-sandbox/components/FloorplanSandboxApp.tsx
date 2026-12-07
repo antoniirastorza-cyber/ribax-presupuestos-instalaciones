@@ -1,13 +1,17 @@
 import { Suspense, lazy, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   ArrowLeft,
+  ArrowRight,
   Box,
   Camera,
+  CheckCircle2,
   Columns2,
   Download,
   FileJson,
   Image as ImageIcon,
   Layers,
+  Maximize2,
+  Minimize2,
   Plus,
   Redo2,
   RotateCcw,
@@ -35,7 +39,11 @@ import {
   capture3DCanvasToPng,
   downloadPngDataUrl,
 } from '../lib/snapshot-exporter';
-import type { NormativeAlert, ViewportMode } from '../types/floorplan';
+import type {
+  FloorplanProject,
+  NormativeAlert,
+  ViewportMode,
+} from '../types/floorplan';
 import { FloorplanCanvas } from './FloorplanCanvas';
 import { InspectorPanel, type InspectorTab } from './InspectorPanel';
 import { LidarImportModal } from './LidarImportModal';
@@ -44,7 +52,36 @@ import { WallElevationsView } from './WallElevationsView';
 
 const Floorplan3DView = lazy(() => import('./Floorplan3DView'));
 
-export default function FloorplanSandboxApp() {
+export interface FloorplanSandboxAppProps {
+  embedded?: boolean;
+  initialProject?: FloorplanProject;
+  onProjectChange?: (project: FloorplanProject) => void;
+  onSyncToEstimate?: (
+    project: FloorplanProject,
+    mode: 'replace_floorplan_items' | 'append'
+  ) => void;
+  onSwitchToModeA?: () => void;
+  onProceedToStep3?: () => void;
+  hasStandaloneDraft?: boolean;
+  onImportStandaloneDraft?: () => void;
+  lastSyncedAt?: string;
+  isMaximized?: boolean;
+  onToggleMaximize?: () => void;
+}
+
+export default function FloorplanSandboxApp({
+  embedded = false,
+  initialProject,
+  onProjectChange,
+  onSyncToEstimate,
+  onSwitchToModeA,
+  onProceedToStep3,
+  hasStandaloneDraft = false,
+  onImportStandaloneDraft,
+  lastSyncedAt,
+  isMaximized = false,
+  onToggleMaximize,
+}: FloorplanSandboxAppProps = {}) {
   const {
     project,
     activeFloor,
@@ -94,11 +131,18 @@ export default function FloorplanSandboxApp() {
     loadWholeProject,
     resetProjectEmpty,
     deleteSelection,
-  } = useFloorplanState();
+  } = useFloorplanState({
+    embedded,
+    initialProject,
+    onProjectChange,
+  });
 
   const [showLidarModal, setShowLidarModal] = useState(false);
   const [showSnapshotDrawer, setShowSnapshotDrawer] = useState(false);
   const [viewportMode, setViewportMode] = useState<ViewportMode>('2d');
+  const [syncMode, setSyncMode] = useState<'replace_floorplan_items' | 'append'>(
+    'replace_floorplan_items'
+  );
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('properties');
   const [focusTarget, setFocusTarget] = useState<{
@@ -304,8 +348,14 @@ export default function FloorplanSandboxApp() {
   const fontCount = project.mepElements.filter((m) => m.trade === 'fontaneria').length;
   const climaCount = project.mepElements.filter((m) => m.trade === 'climatizacion').length;
 
+  const rootContainerClass = embedded
+    ? isMaximized
+      ? 'fixed inset-0 z-50 h-screen w-screen flex flex-col bg-background text-foreground overflow-hidden'
+      : 'h-[78vh] min-h-[620px] w-full flex flex-col bg-background text-foreground overflow-hidden rounded-xl border border-border shadow-xs'
+    : 'h-screen w-screen flex flex-col bg-background text-foreground overflow-hidden';
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-background text-foreground overflow-hidden">
+    <div className={rootContainerClass}>
       {/* Inputs ocultos para archivos */}
       <input
         ref={imageInputRef}
@@ -324,15 +374,38 @@ export default function FloorplanSandboxApp() {
 
       {/* ── BARRA SUPERIOR ── */}
       <header className="shrink-0 border-b border-border bg-card px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleReturnToV1}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-medium transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            Volver a RIBAX V1.0
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!embedded ? (
+            <button
+              type="button"
+              onClick={handleReturnToV1}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-medium transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Volver a RIBAX V1.0
+            </button>
+          ) : (
+            onToggleMaximize && (
+              <button
+                type="button"
+                onClick={onToggleMaximize}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-medium transition-colors"
+                title={isMaximized ? 'Restaurar vista integrada en Paso 2' : 'Maximizar plano a pantalla completa'}
+              >
+                {isMaximized ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5 text-primary" />
+                    <span>Restaurar</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5 text-primary" />
+                    <span>Pantalla completa</span>
+                  </>
+                )}
+              </button>
+            )
+          )}
 
           <div className="h-5 w-px bg-border" />
 
@@ -340,10 +413,22 @@ export default function FloorplanSandboxApp() {
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-bold tracking-tight">RIBAX Plano 2D</span>
               <span className="px-1.5 py-0.5 rounded bg-primary/15 text-primary text-[10px] font-semibold">
-                Fase 2.3 · Visor 3D Rayos X
+                {embedded ? 'Modo B Integrado' : 'Visor 3D Rayos X'}
               </span>
             </div>
           </div>
+
+          {embedded && hasStandaloneDraft && onImportStandaloneDraft && (
+            <button
+              type="button"
+              onClick={onImportStandaloneDraft}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[11px] font-semibold transition-colors"
+              title="Importar a este presupuesto el plano dibujado previamente en el Sandbox local"
+            >
+              <Upload className="w-3 h-3" />
+              <span>Importar borrador del Sandbox local</span>
+            </button>
+          )}
 
           {/* Selector de plantas */}
           <div className="flex items-center gap-1 ml-2 bg-muted/40 p-1 rounded-lg border border-border">
@@ -598,7 +683,59 @@ export default function FloorplanSandboxApp() {
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
 
-          <ThemeToggle />
+          {!embedded && <ThemeToggle />}
+
+          {embedded && onSyncToEstimate && (
+            <div className="flex flex-wrap items-center gap-1.5 pl-1 border-l border-border">
+              <select
+                value={syncMode}
+                onChange={(e) =>
+                  setSyncMode(e.target.value as 'replace_floorplan_items' | 'append')
+                }
+                aria-label="Modo de volcado al presupuesto"
+                className="px-2 py-1.5 rounded-lg border border-border bg-background text-[11px] font-medium text-foreground"
+              >
+                <option value="replace_floorplan_items">Actualizar partidas del plano</option>
+                <option value="append">Añadir sin reemplazar</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onSyncToEstimate(project, syncMode);
+                  flashStatus('Mediciones del plano volcadas al presupuesto oficial.');
+                }}
+                disabled={project.rooms.length === 0 && project.mepElements.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs disabled:opacity-45 transition-colors"
+                title="Volcar mediciones reales y elementos MEP al catálogo oficial del presupuesto"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Volcar al Presupuesto</span>
+              </button>
+
+              {lastSyncedAt && onSwitchToModeA && (
+                <button
+                  type="button"
+                  onClick={onSwitchToModeA}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold transition-colors"
+                >
+                  <Layers className="w-3.5 h-3.5 text-primary" />
+                  <span>Ver Capítulos</span>
+                </button>
+              )}
+
+              {onProceedToStep3 && (
+                <button
+                  type="button"
+                  onClick={onProceedToStep3}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition-opacity"
+                >
+                  <span>Paso 3</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </header>
 

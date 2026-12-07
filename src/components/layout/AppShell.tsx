@@ -422,6 +422,7 @@ export function AppShell() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }
             }}
+            adminSettingsRefreshKey={adminSettingsVersion}
           />
         )}
 

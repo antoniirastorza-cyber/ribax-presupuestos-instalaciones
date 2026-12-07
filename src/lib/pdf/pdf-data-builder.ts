@@ -44,16 +44,59 @@ import {
   type AdminSettings,
   type MaterialOverrideConfig,
 } from '../../services/storage/admin-settings';
+import { calculatePolygonAreaM2 } from '../../features/floorplan-sandbox/lib/geometry';
+import { resolveRoomHasFalseCeiling } from '../../features/floorplan-sandbox/lib/mep-catalog';
+import { computeFloorplanRouting } from '../../features/floorplan-sandbox/lib/routing-engine';
+import { buildFloorWallElevations } from '../../features/floorplan-sandbox/lib/wall-elevation-builder';
 
 // ── TIPOS Y OPCIONES DE PRESENTACIÓN ────────────────────────────────────────
 
 export type ClientPdfGrouping = 'chapter' | 'room';
 export type ClientPdfPriceDetail = 'detailed' | 'chapter_subtotals';
 
+export interface FloorplanPdfSnapshotItem {
+  id: string;
+  floorName: string;
+  mode: '2d' | '3d' | 'elevation';
+  label: string;
+  dataUrl: string;
+  createdAt: string;
+}
+
+export interface FloorplanSummaryMetrics {
+  floorCount: number;
+  roomCount: number;
+  totalAreaM2: number;
+  falseCeilingRooms: number;
+  chaseRooms: number;
+  mepCount: number;
+  snapshotCount: number;
+  lastSyncedAt?: string;
+}
+
+export interface WorkOrderWallStakeoutRow {
+  floorName: string;
+  roomName: string;
+  wallLabel: string;
+  ceilingModeLabel: string;
+  elementLabel: string;
+  circuitOrTubeSpec: string;
+  xFromLeftCm: number;
+  heightFromFloorCm: number;
+}
+
+export interface WorkOrderFloorplanAnnex {
+  summary: FloorplanSummaryMetrics;
+  snapshots: FloorplanPdfSnapshotItem[];
+  wallStakeoutRows: WorkOrderWallStakeoutRow[];
+}
+
 export interface ClientPdfOptions {
   groupBy: ClientPdfGrouping;
   priceDetail: ClientPdfPriceDetail;
   includeDraftWatermark?: boolean;
+  includeFloorplanViews?: boolean;
+  includeElevationViewsInClient?: boolean;
   scenarioOverride?: FinancialScenarioId;
   filenameSuffix?: string;
 }
@@ -137,6 +180,7 @@ export interface ClientPdfData {
   totals: ClientPdfTotals;
   vatClause: VatClauseInfo;
   legalTerms: LegalTerms;
+  floorplanViews: FloorplanPdfSnapshotItem[];
   auditStatus: {
     isReadyForPdf: boolean;
     criticalCount: number;
@@ -203,6 +247,7 @@ export interface InternalStudyPdfData {
   auditReport: TechnicalAuditReport;
   technicalNotes: string;
   aiReview?: AiAuditReview;
+  floorplanSummary?: FloorplanSummaryMetrics;
 }
 
 // ── MODELO 3: HOJA DE OBRA PARA OPERARIOS (ESTRICTAMENTE SIN PRECIOS) ───────
@@ -289,6 +334,7 @@ export interface WorkOrderPdfData {
   totalLaborHours: number;
   auditAlerts: WorkOrderAuditAlert[];
   technicalNotes: string;
+  floorplanAnnex?: WorkOrderFloorplanAnnex;
 }
 
 // ── MODELO DE RESPALDO JSON LOCAL-FIRST ─────────────────────────────────────
@@ -766,6 +812,43 @@ function getLocationSortKey(
   return lvl.orderIndex * 1000 + (unitIdx >= 0 ? unitIdx : 999);
 }
 
+function buildFloorplanSummaryMetrics(
+  estimate: Estimate
+): FloorplanSummaryMetrics | undefined {
+  const fp = estimate.floorplanProject;
+  if (!fp) return undefined;
+  const snapshots = fp.snapshots ?? [];
+  if (fp.rooms.length === 0 && fp.mepElements.length === 0 && snapshots.length === 0) {
+    return undefined;
+  }
+
+  let areaDec = toDecimal(0);
+  let falseCeilingRooms = 0;
+  let chaseRooms = 0;
+  const floorById = new Map(fp.floors.map((fl) => [fl.id, fl]));
+
+  for (const room of fp.rooms) {
+    areaDec = areaDec.plus(calculatePolygonAreaM2(room.polygon));
+    const floor = floorById.get(room.floorId) ?? fp.floors[0];
+    if (floor && resolveRoomHasFalseCeiling(room, floor)) {
+      falseCeilingRooms += 1;
+    } else {
+      chaseRooms += 1;
+    }
+  }
+
+  return {
+    floorCount: fp.floors.length,
+    roomCount: fp.rooms.length,
+    totalAreaM2: areaDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+    falseCeilingRooms,
+    chaseRooms,
+    mepCount: fp.mepElements.length,
+    snapshotCount: snapshots.length,
+    lastSyncedAt: estimate.floorplanLastSyncedAt,
+  };
+}
+
 // ── CONSTRUCTOR PDF 1: CLIENTE ──────────────────────────────────────────────
 
 export function buildClientPdfData(
@@ -778,6 +861,8 @@ export function buildClientPdfData(
     groupBy: options.groupBy ?? 'chapter',
     priceDetail: options.priceDetail ?? 'detailed',
     includeDraftWatermark: options.includeDraftWatermark,
+    includeFloorplanViews: options.includeFloorplanViews,
+    includeElevationViewsInClient: options.includeElevationViewsInClient,
     scenarioOverride: options.scenarioOverride,
     filenameSuffix: options.filenameSuffix,
   };
@@ -869,6 +954,24 @@ export function buildClientPdfData(
   const commercialDiscountAmount =
     allocation.liveFinancials.commercialDiscountAmount ?? 0;
 
+  const allFpSnapshots = estimate.floorplanProject?.snapshots ?? [];
+  const floorplanViews: FloorplanPdfSnapshotItem[] = resolvedOptions.includeFloorplanViews
+    ? allFpSnapshots
+        .filter((snap) =>
+          resolvedOptions.includeElevationViewsInClient
+            ? true
+            : snap.mode === '2d' || snap.mode === '3d'
+        )
+        .map((snap) => ({
+          id: snap.id,
+          floorName: snap.floorName,
+          mode: snap.mode,
+          label: snap.label,
+          dataUrl: snap.dataUrl,
+          createdAt: snap.createdAt,
+        }))
+    : [];
+
   return {
     documentTitle: 'PRESUPUESTO DE INSTALACIONES',
     options: resolvedOptions,
@@ -890,6 +993,7 @@ export function buildClientPdfData(
       allocation.liveFinancials.clientSuppliedMaterials
     ),
     legalTerms,
+    floorplanViews,
     auditStatus: {
       isReadyForPdf: audit.isReadyForPdf,
       criticalCount: audit.criticalCount,
@@ -1035,6 +1139,7 @@ export function buildInternalStudyPdfData(
     auditReport: audit,
     technicalNotes: (estimate.technicalAudit?.technicalNotes ?? '').trim(),
     aiReview: estimate.technicalAudit?.lastAiReview,
+    floorplanSummary: buildFloorplanSummaryMetrics(estimate),
   };
 }
 
@@ -1322,6 +1427,70 @@ export function buildWorkOrderPdfData(
       (estimate.financials.clientSuppliedMaterials && consolidatedMaterials.length === 0)
   );
 
+  const fpSummary = buildFloorplanSummaryMetrics(estimate);
+  let floorplanAnnex: WorkOrderFloorplanAnnex | undefined;
+
+  if (fpSummary && estimate.floorplanProject) {
+    const fp = estimate.floorplanProject;
+    const contingencyPct = fp.contingencyPercent ?? 10;
+    const snapshots: FloorplanPdfSnapshotItem[] = (fp.snapshots ?? []).map((snap) => ({
+      id: snap.id,
+      floorName: stripPricesFromWorkOrderText(snap.floorName),
+      mode: snap.mode,
+      label: stripPricesFromWorkOrderText(snap.label),
+      dataUrl: snap.dataUrl,
+      createdAt: snap.createdAt,
+    }));
+
+    const wallStakeoutRows: WorkOrderWallStakeoutRow[] = [];
+    for (const floor of fp.floors) {
+      const fRooms = fp.rooms.filter((r) => r.floorId === floor.id);
+      const fOpenings = fp.openings.filter((o) => o.floorId === floor.id);
+      const fMep = fp.mepElements.filter((m) => m.floorId === floor.id);
+      if (fRooms.length === 0 || fMep.length === 0) continue;
+
+      const routing = computeFloorplanRouting(
+        floor,
+        fRooms,
+        fOpenings,
+        fMep,
+        contingencyPct
+      );
+      const sheets = buildFloorWallElevations(
+        floor,
+        fRooms,
+        fOpenings,
+        fMep,
+        routing
+      );
+
+      for (const sheet of sheets) {
+        for (const item of sheet.items) {
+          wallStakeoutRows.push({
+            floorName: stripPricesFromWorkOrderText(floor.name),
+            roomName: stripPricesFromWorkOrderText(sheet.roomName),
+            wallLabel: stripPricesFromWorkOrderText(sheet.wallLabel),
+            ceilingModeLabel: sheet.hasFalseCeiling ? 'Falso techo' : 'Rozas',
+            elementLabel: stripPricesFromWorkOrderText(
+              `${item.shortCode} · ${item.label}`
+            ),
+            circuitOrTubeSpec: stripPricesFromWorkOrderText(item.circuitOrTubeSpec),
+            xFromLeftCm: Math.round(item.xFromLeftCm),
+            heightFromFloorCm: Math.round(item.heightFromFloorCm),
+          });
+        }
+      }
+    }
+
+    if (snapshots.length > 0 || wallStakeoutRows.length > 0) {
+      floorplanAnnex = {
+        summary: fpSummary,
+        snapshots,
+        wallStakeoutRows,
+      };
+    }
+  }
+
   return {
     documentTitle: 'ORDEN DE TRABAJO / HOJA DE OBRA',
     noPriceNotice:
@@ -1338,6 +1507,7 @@ export function buildWorkOrderPdfData(
     technicalNotes: stripPricesFromWorkOrderText(
       estimate.technicalAudit?.technicalNotes ?? ''
     ),
+    floorplanAnnex,
   };
 }
 

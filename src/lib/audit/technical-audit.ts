@@ -13,6 +13,7 @@ import { checkAeatReducedVatEligibility } from '../math/aeat-iva';
 import { validateSpanishTaxId } from '../validation/spanish-tax-id';
 import { calculateRebtCableSection } from '../../data/normativa/rebt-calc';
 import { calculateCtePlumbingFlow } from '../../data/normativa/cte-hs4-calc';
+import { validateFloorplanNormative } from '../../features/floorplan-sandbox/lib/normative-rules';
 
 export interface TechnicalAuditFinding {
   id: string;
@@ -24,6 +25,9 @@ export interface TechnicalAuditFinding {
   targetStep: 1 | 2 | 3;
   affectedChapterOrRoom?: string;
   acknowledged: boolean;
+  source?: 'budget' | 'floorplan';
+  floorplanFloorName?: string;
+  suggestedFix?: string;
 }
 
 export interface TechnicalAuditReport {
@@ -826,6 +830,66 @@ export function runTechnicalAudit(estimate: Estimate): TechnicalAuditReport {
       description: `IVA aplicado al 21% sobre una Base Imponible de ${formatCurrency(liveFinancials.netTaxBase)}.`,
       targetStep: 3,
     });
+  }
+
+  // ── 5. AUDITORÍA ESPACIAL DEL PLANO 2D/3D (REBT ITC-BT-27 · CTE DB-HS 5) ─
+  const fp = estimate.floorplanProject;
+  if (fp && (fp.rooms.length > 0 || fp.mepElements.length > 0)) {
+    let spatialAlertCount = 0;
+
+    for (const floor of fp.floors) {
+      const fRooms = fp.rooms.filter((r) => r.floorId === floor.id);
+      const fOpenings = fp.openings.filter((o) => o.floorId === floor.id);
+      const fMep = fp.mepElements.filter((m) => m.floorId === floor.id);
+      if (fRooms.length === 0 && fMep.length === 0) continue;
+
+      const spatialReport = validateFloorplanNormative(
+        floor,
+        fRooms,
+        fOpenings,
+        fMep
+      );
+
+      for (const alert of spatialReport.alerts) {
+        spatialAlertCount += 1;
+        const refText = `${alert.normativeRef} ${alert.title}`.toLowerCase();
+        const category: AuditCategory = /cte|hs\s*[45]|agua|desag[uü]e|bajante|sif[oó]n/.test(
+          refText
+        )
+          ? 'cte'
+          : /rite|clima|radiador|split/.test(refText)
+          ? 'rite'
+          : 'rebt';
+
+        pushFinding({
+          id: `fp-${floor.id}-${alert.id}`,
+          category,
+          severity: alert.severity,
+          normativeRef: alert.normativeRef,
+          title: `[Plano · ${floor.name}] ${alert.title}`,
+          description: alert.description,
+          targetStep: 2,
+          affectedChapterOrRoom: `Plano 2D/3D · ${floor.name}`,
+          source: 'floorplan',
+          floorplanFloorName: floor.name,
+          suggestedFix: alert.suggestedFix,
+        });
+      }
+    }
+
+    if (spatialAlertCount === 0 && fp.mepElements.length > 0) {
+      pushFinding({
+        id: 'fp-spatial-audit-ok',
+        category: 'rebt',
+        severity: 'ok',
+        normativeRef: 'REBT ITC-BT-27 · CTE DB-HS 5',
+        title: 'Auditoría espacial del Plano 2D/3D sin incidencias normativas',
+        description: `Verificadas ${fp.rooms.length} estancias y ${fp.mepElements.length} elementos MEP en el plano sin incumplimientos de volúmenes húmedos ni distancias.`,
+        targetStep: 2,
+        affectedChapterOrRoom: 'Plano 2D/3D',
+        source: 'floorplan',
+      });
+    }
   }
 
   // Ordenar: críticos -> advertencias activas -> advertencias justificadas -> ok

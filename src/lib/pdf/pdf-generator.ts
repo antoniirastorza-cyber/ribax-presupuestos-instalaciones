@@ -18,6 +18,7 @@ import {
   getStatusLabel,
   sanitizePdfText,
   type ClientPdfOptions,
+  type FloorplanPdfSnapshotItem,
   type InternalStudyPdfOptions,
   type PdfHeaderMeta,
 } from './pdf-data-builder';
@@ -155,6 +156,74 @@ function drawSectionHeading(
   doc.setLineWidth(0.25);
   doc.line(MARGIN_X, nextY + 6.8, PAGE_WIDTH - MARGIN_X, nextY + 6.8);
   return nextY + 9.5;
+}
+
+function drawFloorplanSnapshotCard(
+  doc: jsPDF,
+  snap: FloorplanPdfSnapshotItem,
+  currentY: number,
+  accentColor: RgbTuple,
+  footerNote: string
+): number {
+  const maxImgW = CONTENT_WIDTH - 8;
+  const maxImgH = 92;
+
+  let naturalW = 1600;
+  let naturalH = 1000;
+  try {
+    const props = doc.getImageProperties(snap.dataUrl);
+    if (props?.width > 0 && props?.height > 0) {
+      naturalW = props.width;
+      naturalH = props.height;
+    }
+  } catch {
+    // Fallback a proporción 16:10 si el entorno no expone propiedades de imagen
+  }
+
+  const fitted = calculateContainedSize(naturalW, naturalH, maxImgW, maxImgH);
+  const cardH = fitted.height + 16;
+  const y = ensureSpace(doc, currentY, cardH + 4);
+
+  doc.setFillColor(...COLORS.altRow);
+  doc.setDrawColor(...COLORS.border);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, cardH, 1.5, 1.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...accentColor);
+  const modeBadge =
+    snap.mode === 'elevation'
+      ? 'ALZADO DE OBRA'
+      : snap.mode === '3d'
+      ? 'VISTA 3D RAYOS X'
+      : 'PLANO 2D ACOTADO';
+  doc.text(s(`${modeBadge} · ${snap.label}`), MARGIN_X + 4, y + 5.2);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(...COLORS.muted);
+  doc.text(s(snap.floorName), PAGE_WIDTH - MARGIN_X - 4, y + 5.2, {
+    align: 'right',
+  });
+
+  const imgX = MARGIN_X + (CONTENT_WIDTH - fitted.width) / 2;
+  const imgY = y + 7.5;
+  const imgFormat = detectJsPdfImageFormat(snap.dataUrl) ?? 'PNG';
+  try {
+    doc.addImage(snap.dataUrl, imgFormat, imgX, imgY, fitted.width, fitted.height);
+  } catch {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7.5);
+    doc.text(s(`[Vista ${snap.label} adjunta en proyecto]`), MARGIN_X + 6, imgY + 12);
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(...COLORS.slate);
+  doc.text(s(footerNote), MARGIN_X + 4, y + cardH - 3);
+
+  return y + cardH + 4.5;
 }
 
 function drawDocumentHeader(
@@ -785,6 +854,25 @@ export function generateClientEstimatePdf(
     y += 2;
   }
 
+  // 4B. Anexo Gráfico de Vistas 2D/3D (opcional según Paso 5)
+  if (data.floorplanViews.length > 0) {
+    y = drawSectionHeading(
+      doc,
+      'Anexo Gráfico: Vistas del Plano de Instalaciones',
+      y,
+      COLORS.primary
+    );
+    for (const snap of data.floorplanViews) {
+      y = drawFloorplanSnapshotCard(
+        doc,
+        snap,
+        y,
+        COLORS.primary,
+        `${data.meta.referenceNumber} · Vista del proyecto de instalaciones (${snap.floorName})`
+      );
+    }
+  }
+
   // 5. Caja de Aceptación y Firma del Cliente
   y = ensureSpace(doc, y, 42);
   y += 2;
@@ -884,6 +972,32 @@ export function generateInternalStudyPdf(
     doc.setTextColor(...COLORS.navy);
     doc.text(s(infoBits.join('   ·   ')), MARGIN_X + 3, y + 4.5);
     y += 9;
+  }
+
+  if (data.floorplanSummary) {
+    const fps = data.floorplanSummary;
+    const syncText = fps.lastSyncedAt
+      ? `Último volcado al catálogo: ${formatDateEs(fps.lastSyncedAt)}`
+      : 'Plano vinculado pendiente de volcado';
+    const summaryText =
+      `Plantas: ${fps.floorCount} · Estancias: ${fps.roomCount} (${formatNumberEs(fps.totalAreaM2)} m²) · ` +
+      `Falso techo: ${fps.falseCeilingRooms} est. · Rozas: ${fps.chaseRooms} est. · ` +
+      `Elementos MEP: ${fps.mepCount} · Capturas: ${fps.snapshotCount} · ${syncText}`;
+
+    y = ensureSpace(doc, y, 16);
+    doc.setFillColor(...COLORS.primarySoft);
+    doc.setDrawColor(...COLORS.primary);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, 12.5, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...COLORS.primary);
+    doc.text('Plano 2D/3D Vinculado (Modo B)', MARGIN_X + 4, y + 4.8);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...COLORS.navy);
+    doc.text(s(summaryText), MARGIN_X + 4, y + 9.5);
+    y += 16;
   }
 
   // 1. Escalera Financiera REA y Rentabilidad Real
@@ -1547,6 +1661,96 @@ export function generateWorkOrderPdf(
   doc.text('Técnico Responsable (Nombre y Firma):', MARGIN_X + 105, y + 29);
   doc.setDrawColor(...COLORS.muted);
   doc.line(MARGIN_X + 105, y + 34.5, PAGE_WIDTH - MARGIN_X - 4, y + 34.5);
+
+  // 5. ANEXO TÉCNICO DE OBRA: PLANOS Y ALZADOS DE REPLANTEO (ESTRICTAMENTE 0 €)
+  if (
+    data.floorplanAnnex &&
+    (data.floorplanAnnex.snapshots.length > 0 ||
+      data.floorplanAnnex.wallStakeoutRows.length > 0)
+  ) {
+    doc.addPage();
+    y = MARGIN_TOP;
+    y = drawSectionHeading(
+      doc,
+      '5. ANEXO TÉCNICO DE OBRA: PLANOS Y ALZADOS DE REPLANTEO',
+      y,
+      COLORS.emerald
+    );
+
+    const annSummary = data.floorplanAnnex.summary;
+    const summaryLine =
+      `Plantas: ${annSummary.floorCount} · Estancias: ${annSummary.roomCount} (${formatNumberEs(annSummary.totalAreaM2)} m²) · ` +
+      `Falso techo: ${annSummary.falseCeilingRooms} · Rozas: ${annSummary.chaseRooms} · ` +
+      `Elementos MEP: ${annSummary.mepCount}`;
+
+    y = ensureSpace(doc, y, 13);
+    doc.setFillColor(...COLORS.emeraldSoft);
+    doc.setDrawColor(...COLORS.emerald);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, 10, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(...COLORS.navy);
+    doc.text(s(summaryLine), MARGIN_X + 4, y + 6.3);
+    y += 13;
+
+    for (const snap of data.floorplanAnnex.snapshots) {
+      y = drawFloorplanSnapshotCard(
+        doc,
+        snap,
+        y,
+        COLORS.emerald,
+        `${data.meta.referenceNumber} · Hoja técnica de replanteo en obra (sin precios)`
+      );
+    }
+
+    if (data.floorplanAnnex.wallStakeoutRows.length > 0) {
+      y = ensureSpace(doc, y, 18);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(...COLORS.navy);
+      doc.text(
+        'Tabla de Replanteo por Pared (Cotas desde esquina izquierda y suelo)',
+        MARGIN_X,
+        y + 3
+      );
+      y += 6;
+
+      const stakeoutBody: RowInput[] = data.floorplanAnnex.wallStakeoutRows.map((row) => [
+        s(`${row.floorName} · ${row.roomName} · ${row.wallLabel}`),
+        s(row.ceilingModeLabel),
+        s(row.elementLabel),
+        s(row.circuitOrTubeSpec),
+        s(`${row.xFromLeftCm} cm`),
+        s(`${row.heightFromFloorCm} cm`),
+      ]);
+
+      runAutoTable(doc, {
+        startY: y,
+        head: [
+          [
+            'Pared / Estancia',
+            'Techo',
+            'Elemento',
+            'Circuito / Tubo',
+            'Desde esq. izq.',
+            'Altura suelo',
+          ],
+        ],
+        body: stakeoutBody,
+        styles: { fontSize: 7.1, cellPadding: 1.6 },
+        headStyles: { fillColor: COLORS.emerald, textColor: COLORS.white, fontStyle: 'bold' },
+        columnStyles: {
+          0: { cellWidth: 42, fontStyle: 'bold' },
+          1: { cellWidth: 19, halign: 'center' },
+          2: { cellWidth: 38 },
+          3: { cellWidth: 'auto' },
+          4: { cellWidth: 21, halign: 'right', fontStyle: 'bold' },
+          5: { cellWidth: 20, halign: 'right', fontStyle: 'bold' },
+        },
+      });
+    }
+  }
 
   applyFootersToAllPages(
     doc,

@@ -17,6 +17,7 @@ import {
   FileText,
   Info,
   Settings,
+  Box,
 } from 'lucide-react';
 import type { AuditCategory, Estimate } from '../../types/domain';
 import { cn } from '../../lib/utils';
@@ -131,6 +132,25 @@ export function Step4TechnicalAudit({
     () => new Set(estimate.technicalAudit?.acknowledgedFindingIds ?? []),
     [estimate.technicalAudit?.acknowledgedFindingIds]
   );
+
+  const floorplanFindings = useMemo(
+    () => auditReport.findings.filter((f) => f.source === 'floorplan'),
+    [auditReport.findings]
+  );
+
+  const hasFloorplanContent = Boolean(
+    estimate.floorplanProject &&
+      (estimate.floorplanProject.rooms.length > 0 ||
+        estimate.floorplanProject.mepElements.length > 0)
+  );
+
+  const handleFixInFloorplan = () => {
+    onUpdateEstimate((prev) => ({
+      ...prev,
+      activeMeasurementMode: 'modeB',
+    }));
+    onNavigateToStep(2);
+  };
 
   // Toggle warning acknowledgement (persisted automatically in IndexedDB)
   const handleToggleAcknowledge = (findingId: string) => {
@@ -369,6 +389,75 @@ export function Step4TechnicalAudit({
         </div>
       </div>
 
+      {/* BLOQUE ESPACIAL 2D/3D: AUDITORÍA DEL PLANO (SI HAY MODO B ACTIVO) */}
+      {hasFloorplanContent && (
+        <section className="bg-card border border-primary/25 rounded-xl p-5 sm:p-6 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <Box className="w-5 h-5 text-primary" />
+                <h2 className="text-base font-bold">
+                  Auditoría Espacial del Plano 2D/3D (REBT ITC-BT-27 · CTE DB-HS 5)
+                </h2>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Validación geométrica automática sobre volúmenes húmedos de baño, distancias a grifos, cajas de registro y evacuación en árbol.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleFixInFloorplan}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition-opacity shrink-0 shadow-xs"
+            >
+              <Box className="w-3.5 h-3.5" />
+              <span>Corregir en Plano 2D/3D</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-2.5">
+            {floorplanFindings.map((finding) => (
+              <div
+                key={`spatial-${finding.id}`}
+                className={cn(
+                  'p-3.5 rounded-xl border text-xs space-y-1',
+                  finding.severity === 'critical'
+                    ? 'border-destructive/40 bg-destructive/5'
+                    : finding.severity === 'warning'
+                    ? 'border-amber-500/40 bg-amber-500/5'
+                    : 'border-emerald-500/30 bg-emerald-500/5'
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold px-2 py-0.5 rounded bg-card border border-border">
+                      {finding.normativeRef}
+                    </span>
+                    <span className="font-bold text-foreground">{finding.title}</span>
+                  </div>
+                  {finding.severity !== 'ok' && (
+                    <button
+                      type="button"
+                      onClick={handleFixInFloorplan}
+                      className="text-xs font-semibold text-primary hover:underline"
+                    >
+                      Abrir en Plano 2D/3D →
+                    </button>
+                  )}
+                </div>
+                <p className="text-muted-foreground leading-relaxed">{finding.description}</p>
+                {finding.suggestedFix && finding.severity !== 'ok' && (
+                  <p className="text-[11px] text-foreground/90 font-medium pt-0.5">
+                    Solución recomendada: {finding.suggestedFix}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* BLOQUE PRINCIPAL: AUDITORÍA NORMATIVA DETERMINISTA */}
       <section className="bg-card border border-border rounded-xl p-5 sm:p-6 shadow-xs space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border">
@@ -495,7 +584,11 @@ export function Step4TechnicalAudit({
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => onNavigateToStep(finding.targetStep)}
+                          onClick={() =>
+                            finding.source === 'floorplan'
+                              ? handleFixInFloorplan()
+                              : onNavigateToStep(finding.targetStep)
+                          }
                           className={cn(
                             'px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 border',
                             finding.severity === 'critical'
@@ -503,7 +596,11 @@ export function Step4TechnicalAudit({
                               : 'bg-card hover:bg-muted text-foreground border-border'
                           )}
                         >
-                          <span>Ir a corregir (Paso {finding.targetStep})</span>
+                          <span>
+                            {finding.source === 'floorplan'
+                              ? 'Corregir en Plano 2D/3D'
+                              : `Ir a corregir (Paso ${finding.targetStep})`}
+                          </span>
                           <ArrowRight className="w-3.5 h-3.5" />
                         </button>
 
