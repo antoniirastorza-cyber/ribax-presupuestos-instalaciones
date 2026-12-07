@@ -5,6 +5,7 @@ import {
   Package,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Store,
@@ -16,11 +17,15 @@ import { cn } from '../../../lib/utils';
 import { formatCurrency } from '../../../lib/math/money';
 import {
   BASE_COMPONENTS_CATALOG,
+  DEFAULT_LABOR_ONLY_BY_ID,
+  DEFAULT_LABOR_WITH_MATERIALS_BY_ID,
   calculateSupplierNetCost,
   findBestSupplierForComponent,
   resolveEffectiveComponentCost,
   syncSupplierMatrixToMaterialOverrides,
   type ActiveSupplierSelections,
+  type BaseMarketOverridesMap,
+  type CanonicalLaborRoleId,
   type SupplierCompany,
   type SupplierPriceMatrix,
 } from '../../../lib/catalog/base-catalog';
@@ -66,6 +71,9 @@ export function AdminCatalogTab({
   );
   const [activeSelections, setActiveSelections] =
     useState<ActiveSupplierSelections>(settings.activeSupplierSelections ?? {});
+  const [baseMarketOverrides, setBaseMarketOverrides] =
+    useState<BaseMarketOverridesMap>(settings.baseMarketOverrides ?? {});
+  const [batchBaseDiscountPct, setBatchBaseDiscountPct] = useState<number>(0);
   const [materialOverrides, setMaterialOverrides] = useState<
     MaterialOverrideConfig[]
   >(settings.materialOverrides ?? []);
@@ -198,12 +206,84 @@ export function AdminCatalogTab({
     });
   };
 
+  const handleBaseMarketChange = (
+    resourceId: string,
+    defaultMarketPrice: number,
+    patch: { pvp?: number; discountPct?: number }
+  ) => {
+    setBaseMarketOverrides((prev) => {
+      const curr = prev[resourceId] ?? {};
+      const nextPvp = patch.pvp !== undefined ? patch.pvp : curr.pvp;
+      const nextDto =
+        patch.discountPct !== undefined
+          ? Math.max(0, Math.min(95, patch.discountPct))
+          : curr.discountPct;
+
+      const matchesDefaultPvp =
+        nextPvp === undefined || nextPvp === defaultMarketPrice;
+      const matchesDefaultDto = nextDto === undefined || nextDto === 0;
+
+      if (matchesDefaultPvp && matchesDefaultDto) {
+        const copy = { ...prev };
+        delete copy[resourceId];
+        return copy;
+      }
+
+      return {
+        ...prev,
+        [resourceId]: {
+          pvp: nextPvp,
+          discountPct: nextDto,
+        },
+      };
+    });
+  };
+
+  const handleResetBaseMarketItem = (resourceId: string) => {
+    setBaseMarketOverrides((prev) => {
+      if (!(resourceId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[resourceId];
+      return copy;
+    });
+  };
+
+  const handleApplyBatchBaseDiscount = () => {
+    const cleanDto = Math.max(0, Math.min(95, batchBaseDiscountPct));
+    setBaseMarketOverrides((prev) => {
+      const next = { ...prev };
+      for (const comp of filteredCatalog) {
+        const existingPvp = next[comp.resourceId]?.pvp;
+        if (cleanDto === 0 && (existingPvp === undefined || existingPvp === comp.baseMarketPrice)) {
+          delete next[comp.resourceId];
+        } else {
+          next[comp.resourceId] = {
+            ...(existingPvp !== undefined ? { pvp: existingPvp } : {}),
+            discountPct: cleanDto,
+          };
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleResetAllFilteredBaseMarket = () => {
+    setBaseMarketOverrides((prev) => {
+      const next = { ...prev };
+      for (const comp of filteredCatalog) {
+        delete next[comp.resourceId];
+      }
+      return next;
+    });
+  };
+
   const buildUpdatedSettings = (): AdminSettings => {
     const syncedOverrides = syncSupplierMatrixToMaterialOverrides(
       materialOverrides,
       suppliers,
       matrix,
-      activeSelections
+      activeSelections,
+      baseMarketOverrides
     );
 
     return {
@@ -212,6 +292,7 @@ export function AdminCatalogTab({
       suppliers,
       supplierPriceMatrix: matrix,
       activeSupplierSelections: activeSelections,
+      baseMarketOverrides,
       materialOverrides: syncedOverrides,
     };
   };
@@ -261,31 +342,76 @@ export function AdminCatalogTab({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {laborRates.map((lr, idx) => (
-            <div
-              key={lr.id}
-              className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-3"
-            >
-              <span className="text-xs font-semibold text-foreground truncate">
-                {lr.role}
-              </span>
-              <div className="w-28 shrink-0">
-                <NumericInput
-                  mode="decimal"
-                  min={10}
-                  max={120}
-                  value={lr.hourlyRate}
-                  onChange={(val) => {
-                    const updated = [...laborRates];
-                    updated[idx] = { ...lr, hourlyRate: val };
-                    setLaborRates(updated);
-                  }}
-                  suffix="€/h"
-                />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {laborRates.map((lr, idx) => {
+            const canonicalId = lr.id as CanonicalLaborRoleId;
+            const withMaterialsVal =
+              lr.rateWithMaterials ??
+              lr.hourlyRate ??
+              DEFAULT_LABOR_WITH_MATERIALS_BY_ID[canonicalId] ??
+              28;
+            const laborOnlyVal =
+              lr.rateLaborOnly ??
+              DEFAULT_LABOR_ONLY_BY_ID[canonicalId] ??
+              37;
+
+            return (
+              <div
+                key={lr.id}
+                className="p-3.5 rounded-xl border border-border bg-card space-y-2.5"
+              >
+                <span className="text-xs font-bold text-foreground block truncate">
+                  {lr.role}
+                </span>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <span className="text-[10px] font-semibold text-muted-foreground block mb-1">
+                      Obra + Materiales (€/h)
+                    </span>
+                    <NumericInput
+                      mode="decimal"
+                      min={10}
+                      max={150}
+                      value={withMaterialsVal}
+                      onChange={(val) => {
+                        const updated = [...laborRates];
+                        updated[idx] = {
+                          ...lr,
+                          hourlyRate: val,
+                          rateWithMaterials: val,
+                          rateLaborOnly: laborOnlyVal,
+                        };
+                        setLaborRates(updated);
+                      }}
+                      suffix="€/h"
+                    />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-300 block mb-1">
+                      Solo Mano de Obra (€/h)
+                    </span>
+                    <NumericInput
+                      mode="decimal"
+                      min={10}
+                      max={180}
+                      value={laborOnlyVal}
+                      onChange={(val) => {
+                        const updated = [...laborRates];
+                        updated[idx] = {
+                          ...lr,
+                          hourlyRate: withMaterialsVal,
+                          rateWithMaterials: withMaterialsVal,
+                          rateLaborOnly: val,
+                        };
+                        setLaborRates(updated);
+                      }}
+                      suffix="€/h"
+                    />
+                  </div>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -414,14 +540,43 @@ export function AdminCatalogTab({
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-muted-foreground">
             <span>
               Mostrando <strong className="text-foreground">{filteredCatalog.length}</strong> de{' '}
               <strong className="text-foreground">{catalogCounts.all}</strong> componentes base
+              {suppliers.length > 1 && ' · Desliza la tabla para ver todos los proveedores'}
             </span>
-            {suppliers.length > 1 && (
-              <span>Desliza horizontalmente la tabla para comparar todas las casas comerciales</span>
-            )}
+
+            <div className="flex flex-wrap items-center gap-1.5 bg-muted/30 px-2.5 py-1.5 rounded-lg border border-border">
+              <span className="font-semibold text-foreground">
+                Dto. general Base Mercado:
+              </span>
+              <div className="w-20">
+                <NumericInput
+                  mode="decimal"
+                  min={0}
+                  max={95}
+                  value={batchBaseDiscountPct}
+                  onChange={setBatchBaseDiscountPct}
+                  suffix="%"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleApplyBatchBaseDiscount}
+                className="px-2.5 py-1 rounded-md bg-primary/10 hover:bg-primary/20 text-primary border border-primary/30 font-semibold transition-colors"
+              >
+                Aplicar a filtrados ({filteredCatalog.length})
+              </button>
+              <button
+                type="button"
+                onClick={handleResetAllFilteredBaseMarket}
+                title="Restaurar PVP original y 0% dto. en los componentes filtrados"
+                className="px-2 py-1 rounded-md border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground font-medium"
+              >
+                Restaurar base
+              </button>
+            </div>
           </div>
         </div>
 
@@ -433,8 +588,8 @@ export function AdminCatalogTab({
                 <th className="py-2.5 px-3 font-bold min-w-[210px]">
                   Componente Base
                 </th>
-                <th className="py-2.5 px-3 font-bold text-right whitespace-nowrap">
-                  Base Mercado
+                <th className="py-2.5 px-3 font-bold min-w-[185px] border-l border-border">
+                  Base Mercado (PVP € / Dto % / Neto)
                 </th>
                 {suppliers.map((sup) => (
                   <th
@@ -460,9 +615,16 @@ export function AdminCatalogTab({
                   comp,
                   suppliers,
                   matrix,
-                  activeSelections
+                  activeSelections,
+                  baseMarketOverrides
                 );
                 const selectedVal = activeSelections[comp.resourceId] ?? 'base';
+                const baseOv = baseMarketOverrides[comp.resourceId];
+                const basePvp = baseOv?.pvp ?? comp.baseMarketPrice;
+                const baseDto = baseOv?.discountPct ?? 0;
+                const baseNet = calculateSupplierNetCost(basePvp, baseDto);
+                const isBaseEdited =
+                  basePvp !== comp.baseMarketPrice || baseDto > 0;
 
                 return (
                   <tr key={comp.resourceId} className="hover:bg-muted/20">
@@ -485,8 +647,67 @@ export function AdminCatalogTab({
                       )}
                     </td>
 
-                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-foreground align-top whitespace-nowrap">
-                      {formatCurrency(comp.baseMarketPrice)}
+                    <td className="py-2 px-2.5 border-l border-border align-top space-y-1.5">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <div>
+                          <span className="text-[9px] text-muted-foreground block">
+                            PVP €
+                          </span>
+                          <NumericInput
+                            mode="decimal"
+                            min={0}
+                            max={99999}
+                            value={basePvp}
+                            onChange={(val) =>
+                              handleBaseMarketChange(
+                                comp.resourceId,
+                                comp.baseMarketPrice,
+                                { pvp: val }
+                              )
+                            }
+                          />
+                        </div>
+                        <div>
+                          <span className="text-[9px] text-muted-foreground block">
+                            Dto %
+                          </span>
+                          <NumericInput
+                            mode="decimal"
+                            min={0}
+                            max={95}
+                            value={baseDto}
+                            onChange={(val) =>
+                              handleBaseMarketChange(
+                                comp.resourceId,
+                                comp.baseMarketPrice,
+                                { discountPct: val }
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-muted-foreground">
+                          Neto:{' '}
+                          <strong
+                            className={cn(
+                              isBaseEdited ? 'text-primary' : 'text-foreground'
+                            )}
+                          >
+                            {formatCurrency(baseNet)}
+                          </strong>
+                        </span>
+                        {isBaseEdited && (
+                          <button
+                            type="button"
+                            onClick={() => handleResetBaseMarketItem(comp.resourceId)}
+                            title={`Restaurar catálogo (${formatCurrency(comp.baseMarketPrice)})`}
+                            className="p-0.5 rounded text-muted-foreground hover:text-primary hover:bg-muted"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
                     </td>
 
                     {suppliers.map((sup) => {
@@ -575,7 +796,7 @@ export function AdminCatalogTab({
                         className="w-full px-2 py-1.5 rounded-lg border border-border bg-background text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-ring"
                       >
                         <option value="base">
-                          Base Mercado ({formatCurrency(comp.baseMarketPrice)})
+                          Base Mercado ({formatCurrency(baseNet)})
                         </option>
                         {suppliers.map((sup) => {
                           const q = matrix[comp.resourceId]?.[sup.id];
@@ -604,6 +825,12 @@ export function AdminCatalogTab({
                           {formatCurrency(effective.netCost)}
                         </span>
                       </div>
+                      {effective.discountPercent > 0 && (
+                        <div className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 text-right">
+                          PVP {formatCurrency(effective.pvpPrice)} -{' '}
+                          {effective.discountPercent.toFixed(1)}% dto.
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -726,6 +953,7 @@ export function AdminCatalogTab({
                     suppliers,
                     supplierPriceMatrix: matrix,
                     activeSupplierSelections: activeSelections,
+                    baseMarketOverrides,
                     materialOverrides: updatedMats,
                   };
                   await adminService.saveAdminSettings(updated);

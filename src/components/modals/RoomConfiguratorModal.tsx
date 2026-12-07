@@ -51,6 +51,7 @@ interface RoomConfiguratorModalProps {
   chapterName: string;
   chapterCode: string;
   locations?: BuildingLocation[];
+  laborOnlyMode?: boolean;
   onAddItems: (chapterId: string, items: LineItem[]) => void;
 }
 
@@ -64,6 +65,7 @@ export function RoomConfiguratorModal({
   chapterName,
   chapterCode,
   locations = [],
+  laborOnlyMode = false,
   onAddItems,
 }: RoomConfiguratorModalProps) {
   const [generalDisciplineTab, setGeneralDisciplineTab] = useState<
@@ -367,7 +369,9 @@ export function RoomConfiguratorModal({
       : rawItems;
 
     return adminSettingsCache
-      ? applyAdminCostsToLineItems(itemsWithLocation, adminSettingsCache).items
+      ? applyAdminCostsToLineItems(itemsWithLocation, adminSettingsCache, {
+          laborOnlyMode,
+        }).items
       : itemsWithLocation;
   }, [
     effectiveDiscipline,
@@ -412,6 +416,7 @@ export function RoomConfiguratorModal({
     hvacEquipmentType,
     activeLocation,
     adminSettingsCache,
+    laborOnlyMode,
   ]);
 
   const previewTotalDirectCost = useMemo(() => {

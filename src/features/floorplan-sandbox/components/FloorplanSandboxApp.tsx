@@ -5,6 +5,7 @@ import {
   Box,
   Camera,
   CheckCircle2,
+  ChevronDown,
   Columns2,
   Download,
   FileJson,
@@ -58,7 +59,8 @@ export interface FloorplanSandboxAppProps {
   onProjectChange?: (project: FloorplanProject) => void;
   onSyncToEstimate?: (
     project: FloorplanProject,
-    mode: 'replace_floorplan_items' | 'append'
+    mode: 'replace_floorplan_items' | 'append',
+    openModeAAfterSync?: boolean
   ) => void;
   onSwitchToModeA?: () => void;
   onProceedToStep3?: () => void;
@@ -140,9 +142,7 @@ export default function FloorplanSandboxApp({
   const [showLidarModal, setShowLidarModal] = useState(false);
   const [showSnapshotDrawer, setShowSnapshotDrawer] = useState(false);
   const [viewportMode, setViewportMode] = useState<ViewportMode>('2d');
-  const [syncMode, setSyncMode] = useState<'replace_floorplan_items' | 'append'>(
-    'replace_floorplan_items'
-  );
+  const [showSyncMenu, setShowSyncMenu] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('properties');
   const [focusTarget, setFocusTarget] = useState<{
@@ -686,32 +686,68 @@ export default function FloorplanSandboxApp({
           {!embedded && <ThemeToggle />}
 
           {embedded && onSyncToEstimate && (
-            <div className="flex flex-wrap items-center gap-1.5 pl-1 border-l border-border">
-              <select
-                value={syncMode}
-                onChange={(e) =>
-                  setSyncMode(e.target.value as 'replace_floorplan_items' | 'append')
-                }
-                aria-label="Modo de volcado al presupuesto"
-                className="px-2 py-1.5 rounded-lg border border-border bg-background text-[11px] font-medium text-foreground"
-              >
-                <option value="replace_floorplan_items">Actualizar partidas del plano</option>
-                <option value="append">Añadir sin reemplazar</option>
-              </select>
+            <div className="relative flex flex-wrap items-center gap-1.5 pl-1 border-l border-border">
+              <div className="inline-flex items-stretch rounded-lg shadow-xs overflow-hidden border border-emerald-600">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSyncMenu(false);
+                    onSyncToEstimate(project, 'replace_floorplan_items', true);
+                  }}
+                  disabled={project.rooms.length === 0 && project.mepElements.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-45 transition-colors"
+                  title="Volcar estancias, trazados y elementos MEP a capítulos editables en Modo A"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Generar Capítulos y ver en Modo A</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSyncMenu((v) => !v)}
+                  disabled={project.rooms.length === 0 && project.mepElements.length === 0}
+                  aria-label="Más opciones de volcado al presupuesto"
+                  className="px-1.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white border-l border-emerald-500/40 disabled:opacity-45 transition-colors"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  onSyncToEstimate(project, syncMode);
-                  flashStatus('Mediciones del plano volcadas al presupuesto oficial.');
-                }}
-                disabled={project.rooms.length === 0 && project.mepElements.length === 0}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs disabled:opacity-45 transition-colors"
-                title="Volcar mediciones reales y elementos MEP al catálogo oficial del presupuesto"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Volcar al Presupuesto</span>
-              </button>
+              {showSyncMenu && (
+                <div className="absolute right-0 top-full mt-1 w-64 p-1.5 rounded-xl border border-border bg-popover text-popover-foreground shadow-xl z-40 space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSyncMenu(false);
+                      onSyncToEstimate(project, 'replace_floorplan_items', false);
+                      flashStatus('Partidas del plano actualizadas sin salir del editor.');
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted text-xs font-semibold transition-colors"
+                  >
+                    Solo actualizar partidas (seguir en Plano)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSyncMenu(false);
+                      onSyncToEstimate(project, 'append', true);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    Añadir sin reemplazar y ver en Modo A
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSyncMenu(false);
+                      onSyncToEstimate(project, 'append', false);
+                      flashStatus('Mediciones del plano añadidas al presupuesto.');
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    Añadir sin reemplazar (seguir en Plano)
+                  </button>
+                </div>
+              )}
 
               {lastSyncedAt && onSwitchToModeA && (
                 <button

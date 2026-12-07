@@ -34,6 +34,13 @@ export type SupplierPriceMatrix = Record<string, Record<string, SupplierQuoteEnt
  */
 export type ActiveSupplierSelections = Record<string, string>;
 
+export interface BaseMarketOverrideEntry {
+  pvp?: number;
+  discountPct?: number;
+}
+
+export type BaseMarketOverridesMap = Record<string, BaseMarketOverrideEntry>;
+
 export interface MaterialOverrideEntry {
   id: string;
   resourceId: string;
@@ -47,6 +54,8 @@ export interface LaborRateEntry {
   id: string;
   role: string;
   hourlyRate: number;
+  rateWithMaterials?: number;
+  rateLaborOnly?: number;
 }
 
 export interface CatalogAdminContext {
@@ -55,7 +64,28 @@ export interface CatalogAdminContext {
   suppliers?: SupplierCompany[];
   supplierPriceMatrix?: SupplierPriceMatrix;
   activeSupplierSelections?: ActiveSupplierSelections;
+  baseMarketOverrides?: BaseMarketOverridesMap;
 }
+
+export const DEFAULT_LABOR_WITH_MATERIALS_BY_ID: Record<
+  'lr-elec' | 'lr-font' | 'lr-frig' | 'lr-ayud',
+  number
+> = {
+  'lr-elec': 28.0,
+  'lr-font': 27.5,
+  'lr-frig': 32.0,
+  'lr-ayud': 22.0,
+};
+
+export const DEFAULT_LABOR_ONLY_BY_ID: Record<
+  'lr-elec' | 'lr-font' | 'lr-frig' | 'lr-ayud',
+  number
+> = {
+  'lr-elec': 37.0,
+  'lr-font': 36.0,
+  'lr-frig': 42.0,
+  'lr-ayud': 28.0,
+};
 
 /**
  * Consolidated catalog of standard base components used across RIBAX
@@ -1043,13 +1073,14 @@ export interface EffectiveComponentResolution {
 
 /**
  * Resolves the effective cost for a base component from active supplier selection
- * (or falls back to market base price if no active supplier quote exists).
+ * (or falls back to Base Mercado with optional direct PVP & discount overrides).
  */
 export function resolveEffectiveComponentCost(
   component: BaseCatalogComponent,
   suppliers: SupplierCompany[],
   matrix: SupplierPriceMatrix,
-  activeSelections: ActiveSupplierSelections = {}
+  activeSelections: ActiveSupplierSelections = {},
+  baseMarketOverrides?: BaseMarketOverridesMap
 ): EffectiveComponentResolution {
   const selectedSupplierId = activeSelections[component.resourceId];
   if (selectedSupplierId && selectedSupplierId !== 'base') {
@@ -1071,25 +1102,37 @@ export function resolveEffectiveComponentCost(
     }
   }
 
+  const baseOverride = baseMarketOverrides?.[component.resourceId];
+  const pvpPrice =
+    baseOverride?.pvp !== undefined && baseOverride.pvp >= 0
+      ? roundMoney(baseOverride.pvp)
+      : roundMoney(component.baseMarketPrice);
+  const discountPercent =
+    baseOverride?.discountPct !== undefined
+      ? roundMoney(Math.max(0, Math.min(95, baseOverride.discountPct)))
+      : 0;
+  const netCost = calculateSupplierNetCost(pvpPrice, discountPercent);
+
   return {
     sourceType: 'base',
     supplierId: null,
-    supplierName: 'Precio Base Mercado',
-    pvpPrice: roundMoney(component.baseMarketPrice),
-    discountPercent: 0,
-    netCost: roundMoney(component.baseMarketPrice),
+    supplierName: 'Base Mercado',
+    pvpPrice,
+    discountPercent,
+    netCost,
   };
 }
 
 /**
- * Synchronizes active supplier quotes from the catalog matrix into `materialOverrides`
+ * Synchronizes active supplier quotes and direct Base Mercado overrides into `materialOverrides`
  * while preserving any custom non-catalog material overrides created by the user.
  */
 export function syncSupplierMatrixToMaterialOverrides(
   existingOverrides: MaterialOverrideEntry[],
   suppliers: SupplierCompany[],
   matrix: SupplierPriceMatrix,
-  activeSelections: ActiveSupplierSelections
+  activeSelections: ActiveSupplierSelections,
+  baseMarketOverrides?: BaseMarketOverridesMap
 ): MaterialOverrideEntry[] {
   const catalogIds = new Set(BASE_COMPONENTS_CATALOG.map((c) => c.resourceId));
   const customOnly = existingOverrides.filter(
@@ -1102,9 +1145,16 @@ export function syncSupplierMatrixToMaterialOverrides(
       comp,
       suppliers,
       matrix,
-      activeSelections
+      activeSelections,
+      baseMarketOverrides
     );
-    if (resolved.sourceType === 'supplier') {
+    const hasBaseEdit =
+      resolved.sourceType === 'base' &&
+      baseMarketOverrides?.[comp.resourceId] !== undefined &&
+      (resolved.discountPercent > 0 ||
+        resolved.pvpPrice !== roundMoney(comp.baseMarketPrice));
+
+    if (resolved.sourceType === 'supplier' || hasBaseEdit) {
       catalogOverrides.push({
         id: `ov-${comp.resourceId}`,
         resourceId: comp.resourceId,
@@ -1118,6 +1168,10 @@ export function syncSupplierMatrixToMaterialOverrides(
 
   return [...catalogOverrides, ...customOnly];
 }
+
+const BASE_CATALOG_BY_ID = new Map<string, BaseCatalogComponent>(
+  BASE_COMPONENTS_CATALOG.map((c) => [c.resourceId, c])
+);
 
 function buildEffectiveMaterialCostMap(
   ctx: CatalogAdminContext
@@ -1136,16 +1190,20 @@ function buildEffectiveMaterialCostMap(
   const suppliers = ctx.suppliers ?? [];
   const matrix = ctx.supplierPriceMatrix ?? {};
   const selections = ctx.activeSupplierSelections ?? {};
+  const baseOverrides = ctx.baseMarketOverrides ?? {};
+
   for (const comp of BASE_COMPONENTS_CATALOG) {
     const selectedId = selections[comp.resourceId];
-    if (selectedId && selectedId !== 'base') {
+    const hasBaseOverride = baseOverrides[comp.resourceId] !== undefined;
+    if ((selectedId && selectedId !== 'base') || hasBaseOverride) {
       const resolved = resolveEffectiveComponentCost(
         comp,
         suppliers,
         matrix,
-        selections
+        selections,
+        baseOverrides
       );
-      if (resolved.sourceType === 'supplier') {
+      if (resolved.sourceType === 'supplier' || hasBaseOverride) {
         costMap.set(comp.resourceId, resolved.netCost);
       }
     }
@@ -1154,42 +1212,86 @@ function buildEffectiveMaterialCostMap(
   return costMap;
 }
 
-function resolveLaborHourlyRate(
-  resourceId: string,
-  resourceName: string,
-  laborRates?: LaborRateEntry[]
-): number | null {
-  if (!laborRates || laborRates.length === 0) return null;
-  const text = `${resourceId} ${resourceName}`.toLowerCase();
+export type CanonicalLaborRoleId = 'lr-elec' | 'lr-font' | 'lr-frig' | 'lr-ayud';
 
+function resolveCanonicalLaborId(categoryOrText: string): CanonicalLaborRoleId | null {
+  const text = categoryOrText.toLowerCase();
   if (text.includes('ayud') || text.includes('peon') || text.includes('peón')) {
-    const row = laborRates.find((r) => r.id === 'lr-ayud');
-    return row ? row.hourlyRate : null;
+    return 'lr-ayud';
   }
   if (text.includes('frigor') || text.includes('clima')) {
-    const row = laborRates.find((r) => r.id === 'lr-frig');
-    return row ? row.hourlyRate : null;
+    return 'lr-frig';
   }
   if (text.includes('font')) {
-    const row = laborRates.find((r) => r.id === 'lr-font');
-    return row ? row.hourlyRate : null;
+    return 'lr-font';
   }
   if (text.includes('elec')) {
-    const row = laborRates.find((r) => r.id === 'lr-elec');
-    return row ? row.hourlyRate : null;
+    return 'lr-elec';
   }
   return null;
 }
 
 /**
- * Applies saved Admin net material costs (from supplier matrix / overrides) and
- * labor hourly rates onto generated or existing LineItems without mutating inputs.
+ * Helper único que resuelve la tarifa €/h efectiva para una categoría profesional o disciplina,
+ * conmutando automáticamente entre `Obra + Materiales` y `Solo Mano de Obra`.
+ */
+export function getEffectiveLaborRate(
+  adminConfig: Pick<CatalogAdminContext, 'laborRates'> | undefined | null,
+  categoryOrResource: string,
+  laborOnlyMode = false
+): number {
+  const canonicalId: CanonicalLaborRoleId =
+    resolveCanonicalLaborId(categoryOrResource) ??
+    (categoryOrResource === 'fontaneria'
+      ? 'lr-font'
+      : categoryOrResource === 'climatizacion'
+        ? 'lr-frig'
+        : 'lr-elec');
+
+  const row = adminConfig?.laborRates?.find((r) => r.id === canonicalId);
+  if (laborOnlyMode) {
+    return roundMoney(row?.rateLaborOnly ?? DEFAULT_LABOR_ONLY_BY_ID[canonicalId]);
+  }
+  return roundMoney(
+    row?.hourlyRate ??
+      row?.rateWithMaterials ??
+      DEFAULT_LABOR_WITH_MATERIALS_BY_ID[canonicalId]
+  );
+}
+
+function resolveLaborHourlyRate(
+  resourceId: string,
+  resourceName: string,
+  laborRates?: LaborRateEntry[],
+  laborOnlyMode = false
+): number | null {
+  const canonicalId = resolveCanonicalLaborId(`${resourceId} ${resourceName}`);
+  if (!canonicalId) return null;
+  if (!laborRates || laborRates.length === 0) {
+    return laborOnlyMode
+      ? DEFAULT_LABOR_ONLY_BY_ID[canonicalId]
+      : DEFAULT_LABOR_WITH_MATERIALS_BY_ID[canonicalId];
+  }
+  return getEffectiveLaborRate({ laborRates }, canonicalId, laborOnlyMode);
+}
+
+export interface ApplyAdminCostsOptions {
+  laborOnlyMode?: boolean;
+  restoreBaseCatalogPrices?: boolean;
+}
+
+/**
+ * Applies saved Admin net material costs (from supplier matrix / Base Mercado overrides)
+ * and labor hourly rates (Obra+Mat vs Solo MO) onto LineItems without mutating inputs.
  */
 export function applyAdminCostsToLineItems(
   items: LineItem[],
-  adminContext: CatalogAdminContext
+  adminContext: CatalogAdminContext,
+  options: ApplyAdminCostsOptions = {}
 ): { items: LineItem[]; updatedCount: number } {
   const matCostMap = buildEffectiveMaterialCostMap(adminContext);
+  const laborOnlyMode = Boolean(options.laborOnlyMode);
+  const restoreBase = Boolean(options.restoreBaseCatalogPrices);
   let updatedCount = 0;
 
   const updatedItems = items.map((item) => {
@@ -1201,7 +1303,26 @@ export function applyAdminCostsToLineItems(
     const updatedComponents = item.components.map((comp) => {
       let nextUnitCost = comp.unitCost;
 
-      if (comp.kind === 'material' || comp.kind === 'machinery') {
+      if (comp.kind === 'material') {
+        if (laborOnlyMode) {
+          if (comp.unitCost !== 0) {
+            nextUnitCost = 0;
+            itemChanged = true;
+          }
+        } else {
+          const overrideCost = matCostMap.get(comp.resourceId);
+          if (overrideCost !== undefined && overrideCost !== comp.unitCost) {
+            nextUnitCost = overrideCost;
+            itemChanged = true;
+          } else if (overrideCost === undefined && restoreBase) {
+            const baseCatalogItem = BASE_CATALOG_BY_ID.get(comp.resourceId);
+            if (baseCatalogItem && baseCatalogItem.baseMarketPrice !== comp.unitCost) {
+              nextUnitCost = roundMoney(baseCatalogItem.baseMarketPrice);
+              itemChanged = true;
+            }
+          }
+        }
+      } else if (comp.kind === 'machinery') {
         const overrideCost = matCostMap.get(comp.resourceId);
         if (overrideCost !== undefined && overrideCost !== comp.unitCost) {
           nextUnitCost = overrideCost;
@@ -1211,7 +1332,8 @@ export function applyAdminCostsToLineItems(
         const rate = resolveLaborHourlyRate(
           comp.resourceId,
           comp.resourceName,
-          adminContext.laborRates
+          adminContext.laborRates,
+          laborOnlyMode
         );
         if (rate !== null && rate > 0 && rate !== comp.unitCost) {
           nextUnitCost = rate;
@@ -1254,12 +1376,18 @@ export function applyAdminCostsToLineItems(
  */
 export function applyAdminCostsToEstimate(
   estimate: Estimate,
-  adminContext: CatalogAdminContext
+  adminContext: CatalogAdminContext,
+  options: ApplyAdminCostsOptions = {}
 ): { estimate: Estimate; updatedCount: number } {
+  const effectiveLaborOnly =
+    options.laborOnlyMode ?? Boolean(estimate.financials.laborOnlyMode);
   let totalUpdated = 0;
 
   const nextChapters = estimate.chapters.map((chap) => {
-    const res = applyAdminCostsToLineItems(chap.items, adminContext);
+    const res = applyAdminCostsToLineItems(chap.items, adminContext, {
+      ...options,
+      laborOnlyMode: effectiveLaborOnly,
+    });
     totalUpdated += res.updatedCount;
     return {
       ...chap,
@@ -1276,4 +1404,25 @@ export function applyAdminCostsToEstimate(
     estimate: recalculated,
     updatedCount: totalUpdated,
   };
+}
+
+/**
+ * Alterna la modalidad del presupuesto entre `Completo (Mat. + MO)` y `Solo Mano de Obra`,
+ * fijando materiales a 0 € (o restaurándolos desde Admin/Catálogo) y cambiando
+ * automáticamente las tarifas €/h de los operarios.
+ */
+export function toggleEstimateLaborOnlyMode(
+  estimate: Estimate,
+  laborOnlyMode: boolean,
+  adminContext: CatalogAdminContext = {}
+): Estimate {
+  const applied = applyAdminCostsToEstimate(estimate, adminContext, {
+    laborOnlyMode,
+    restoreBaseCatalogPrices: !laborOnlyMode,
+  }).estimate;
+
+  return recalculateEstimateFinancials(applied, {
+    laborOnlyMode,
+    clientSuppliedMaterials: laborOnlyMode,
+  });
 }

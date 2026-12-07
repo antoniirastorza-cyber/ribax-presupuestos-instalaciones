@@ -7,14 +7,20 @@ import type {
   LineItem,
 } from '../../types/domain';
 import type {
+  FloorLevel,
   FloorplanProject,
   MepElement2D,
+  Room2D,
 } from '../../features/floorplan-sandbox/types/floorplan';
-import { calculatePolygonAreaM2 } from '../../features/floorplan-sandbox/lib/geometry';
+import {
+  calculatePolygonAreaM2,
+  isPointInPolygon,
+} from '../../features/floorplan-sandbox/lib/geometry';
 import { computeFloorplanRouting } from '../../features/floorplan-sandbox/lib/routing-engine';
 import {
   BASE_COMPONENTS_CATALOG,
   applyAdminCostsToLineItems,
+  getEffectiveLaborRate,
   type BaseCatalogComponent,
   type CatalogAdminContext,
 } from '../catalog/base-catalog';
@@ -32,6 +38,7 @@ export interface FloorplanSyncSummary {
   itemsGenerated: number;
   chaptersTouched: Discipline[];
   totalFloors: number;
+  roomsTouched: number;
   totalAreaM2: number;
   replacedFloorplanItems: number;
 }
@@ -45,10 +52,10 @@ const CATALOG_BY_ID = new Map<string, BaseCatalogComponent>(
   BASE_COMPONENTS_CATALOG.map((c) => [c.resourceId, c])
 );
 
-const DEFAULT_LABOR_RATES_MAP: Record<'elec' | 'font' | 'frig', { id: string; name: string; rate: number }> = {
-  elec: { id: 'lr-elec', name: 'Oficial 1ª Electricista', rate: 28.0 },
-  font: { id: 'lr-font', name: 'Oficial 1ª Fontanero', rate: 27.5 },
-  frig: { id: 'lr-frig', name: 'Oficial 1ª Frigorista / Climatización', rate: 32.0 },
+const TRADE_META: Record<'elec' | 'font' | 'frig', { id: string; name: string }> = {
+  elec: { id: 'lr-elec', name: 'Oficial 1ª Electricista' },
+  font: { id: 'lr-font', name: 'Oficial 1ª Fontanero' },
+  frig: { id: 'lr-frig', name: 'Oficial 1ª Frigorista / Climatización' },
 };
 
 const CHAPTER_DEFAULTS: Record<Discipline, { name: string }> = {
@@ -86,16 +93,18 @@ function makeLaborComponent(
   itemId: string,
   trade: 'elec' | 'font' | 'frig',
   yieldHours: number,
-  idx: number
+  idx: number,
+  adminContext?: CatalogAdminContext,
+  laborOnlyMode = false
 ): BreakdownComponent {
-  const def = DEFAULT_LABOR_RATES_MAP[trade];
-  const unitCost = roundMoney(def.rate);
+  const meta = TRADE_META[trade];
+  const unitCost = getEffectiveLaborRate(adminContext, meta.id, laborOnlyMode);
   const totalCost = roundMoney(toDecimal(yieldHours).times(toDecimal(unitCost)));
 
   return {
     id: `${itemId}-mo-${idx}`,
-    resourceId: def.id,
-    resourceName: def.name,
+    resourceId: meta.id,
+    resourceName: meta.name,
     kind: 'labor',
     unit: 'h',
     yieldQuantity: yieldHours,
@@ -106,7 +115,7 @@ function makeLaborComponent(
 
 interface DraftFloorplanLineSpec {
   idKey: string;
-  code: string;
+  baseCode: string;
   name: string;
   description: string;
   unit: string;
@@ -116,12 +125,23 @@ interface DraftFloorplanLineSpec {
   materials: Array<{ resourceId: string; yieldQuantity: number }>;
   laborTrade: 'elec' | 'font' | 'frig';
   laborHoursPerUnit: number;
+  levelId: string;
+  levelName: string;
+  zone: string;
+  locationPath: string;
   roomDimensions?: LineItem['roomDimensions'];
+}
+
+function roundQuantity2(val: Decimal): number {
+  return val.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
 }
 
 function buildLineItemFromSpec(
   spec: DraftFloorplanLineSpec,
-  stamp: string
+  assignedCode: string,
+  stamp: string,
+  adminContext?: CatalogAdminContext,
+  laborOnlyMode = false
 ): LineItem {
   const itemId = `fp-${spec.idKey}-${stamp}`;
   const components: BreakdownComponent[] = [
@@ -132,7 +152,9 @@ function buildLineItemFromSpec(
       itemId,
       spec.laborTrade,
       spec.laborHoursPerUnit,
-      spec.materials.length + 1
+      spec.materials.length + 1,
+      adminContext,
+      laborOnlyMode
     ),
   ];
 
@@ -141,7 +163,7 @@ function buildLineItemFromSpec(
 
   return {
     id: itemId,
-    code: spec.code,
+    code: assignedCode,
     name: spec.name,
     description: spec.description,
     unit: spec.unit,
@@ -153,99 +175,139 @@ function buildLineItemFromSpec(
     discipline: spec.discipline,
     components,
     normativeReference: spec.normativeReference,
-    levelName: 'Plano 2D/3D',
-    zone: 'Medición de Plano',
-    locationPath: 'Plano 2D/3D › Medición Global',
+    levelId: spec.levelId,
+    levelName: spec.levelName,
+    zone: spec.zone,
+    locationPath: spec.locationPath,
     roomDimensions: spec.roomDimensions,
     sourceOrigin: 'floorplan',
   };
 }
 
-function roundQuantity2(val: Decimal): number {
-  return val.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
+interface RoomTakeoffBucket {
+  bucketKey: string;
+  floor: FloorLevel;
+  room?: Room2D;
+  zoneName: string;
+  locationPath: string;
+  areaM2: number;
+  mepElements: MepElement2D[];
+  elecC1GrossDec: Decimal;
+  elecC2GrossDec: Decimal;
+  waterAfGrossDec: Decimal;
+  waterAcsGrossDec: Decimal;
+  drain32GrossDec: Decimal;
+  drain40GrossDec: Decimal;
+  drain50GrossDec: Decimal;
+  drain110GrossDec: Decimal;
+  climaRefrigGrossDec: Decimal;
+  climaHeatingGrossDec: Decimal;
+  plumbingFixingsCount: number;
+  climaFixingsCount: number;
+}
+
+function createRoomBucket(
+  bucketKey: string,
+  floor: FloorLevel,
+  zoneName: string,
+  room?: Room2D
+): RoomTakeoffBucket {
+  const areaM2 = room
+    ? roundQuantity2(toDecimal(calculatePolygonAreaM2(room.polygon)))
+    : 0;
+  return {
+    bucketKey,
+    floor,
+    room,
+    zoneName,
+    locationPath: `${floor.name} › ${zoneName}`,
+    areaM2,
+    mepElements: [],
+    elecC1GrossDec: toDecimal(0),
+    elecC2GrossDec: toDecimal(0),
+    waterAfGrossDec: toDecimal(0),
+    waterAcsGrossDec: toDecimal(0),
+    drain32GrossDec: toDecimal(0),
+    drain40GrossDec: toDecimal(0),
+    drain50GrossDec: toDecimal(0),
+    drain110GrossDec: toDecimal(0),
+    climaRefrigGrossDec: toDecimal(0),
+    climaHeatingGrossDec: toDecimal(0),
+    plumbingFixingsCount: 0,
+    climaFixingsCount: 0,
+  };
+}
+
+function resolveElementRoomId(el: MepElement2D, rooms: Room2D[]): string | null {
+  if (el.roomId && rooms.some((r) => r.id === el.roomId)) {
+    return el.roomId;
+  }
+  const hit = rooms.find((r) => isPointInPolygon({ x: el.x, y: el.y }, r.polygon));
+  return hit ? hit.id : null;
+}
+
+function distributeTotalDeltaToBuckets(
+  buckets: RoomTakeoffBucket[],
+  targetTotal: number,
+  getter: (b: RoomTakeoffBucket) => Decimal,
+  setter: (b: RoomTakeoffBucket, nextVal: Decimal) => void,
+  fallbackBucket: RoomTakeoffBucket
+): void {
+  const targetDec = toDecimal(targetTotal);
+  let currentSum = toDecimal(0);
+  let heaviestBucket: RoomTakeoffBucket | null = null;
+  let heaviestVal = toDecimal(-1);
+
+  for (const b of buckets) {
+    const val = getter(b);
+    currentSum = currentSum.plus(val);
+    if (val.greaterThan(heaviestVal)) {
+      heaviestVal = val;
+      heaviestBucket = b;
+    }
+  }
+
+  const delta = targetDec.minus(currentSum).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  if (delta.abs().lessThanOrEqualTo(0.01)) return;
+
+  const recipient =
+    heaviestBucket && heaviestVal.greaterThan(0) ? heaviestBucket : fallbackBucket;
+  const nextVal = Decimal.max(0, getter(recipient).plus(delta));
+  setter(recipient, nextVal);
 }
 
 function countMep(elements: MepElement2D[], predicate: (el: MepElement2D) => boolean): number {
   return elements.filter(predicate).length;
 }
 
-/**
- * Calcula las mediciones reales sobre todas las plantas del `FloorplanProject`,
- * genera partidas trazables (`sourceOrigin: 'floorplan'`) mapeadas al catálogo
- * oficial, aplica tarifas Admin / Solo Mano de Obra y recalcula la escalera REA.
- */
-export function syncFloorplanToEstimate(
-  estimate: Estimate,
-  floorplanProject: FloorplanProject,
-  options: FloorplanSyncOptions = {}
-): FloorplanSyncResult {
-  const mode: FloorplanSyncMode = options.mode ?? 'replace_floorplan_items';
-  const contingencyPercent = floorplanProject.contingencyPercent ?? 10;
-
-  let totalAreaDec = toDecimal(0);
-  let elecC1GrossDec = toDecimal(0);
-  let elecC2GrossDec = toDecimal(0);
-  let waterAfGrossDec = toDecimal(0);
-  let waterAcsGrossDec = toDecimal(0);
-  let drain32GrossDec = toDecimal(0);
-  let drain40GrossDec = toDecimal(0);
-  let drain50GrossDec = toDecimal(0);
-  let drain110GrossDec = toDecimal(0);
-  let drainFallbackGrossDec = toDecimal(0);
-  let climaRefrigGrossDec = toDecimal(0);
-  let climaHeatingGrossDec = toDecimal(0);
-  let plumbingFixingsTotal = 0;
-  let climaFixingsTotal = 0;
-
-  for (const floor of floorplanProject.floors) {
-    const fRooms = floorplanProject.rooms.filter((r) => r.floorId === floor.id);
-    const fOpenings = floorplanProject.openings.filter((o) => o.floorId === floor.id);
-    const fMep = floorplanProject.mepElements.filter((m) => m.floorId === floor.id);
-
-    for (const room of fRooms) {
-      totalAreaDec = totalAreaDec.plus(calculatePolygonAreaM2(room.polygon));
-    }
-
-    const routing = computeFloorplanRouting(
-      floor,
-      fRooms,
-      fOpenings,
-      fMep,
-      contingencyPercent
-    );
-    const t = routing.takeoff.totals;
-
-    elecC1GrossDec = elecC1GrossDec.plus(t.elecC1GrossM);
-    elecC2GrossDec = elecC2GrossDec.plus(t.elecC2GrossM);
-    waterAfGrossDec = waterAfGrossDec.plus(t.waterAfGrossM);
-    waterAcsGrossDec = waterAcsGrossDec.plus(t.waterAcsGrossM);
-    if (t.drainPvcByDiameter) {
-      drain32GrossDec = drain32GrossDec.plus(t.drainPvcByDiameter.d32GrossM);
-      drain40GrossDec = drain40GrossDec.plus(t.drainPvcByDiameter.d40GrossM);
-      drain50GrossDec = drain50GrossDec.plus(t.drainPvcByDiameter.d50GrossM);
-      drain110GrossDec = drain110GrossDec.plus(t.drainPvcByDiameter.d110GrossM);
-    } else {
-      drainFallbackGrossDec = drainFallbackGrossDec.plus(t.drainPvcGrossM);
-    }
-    climaRefrigGrossDec = climaRefrigGrossDec.plus(t.climaRefrigGrossM);
-    climaHeatingGrossDec = climaHeatingGrossDec.plus(t.climaHeatingGrossM);
-    plumbingFixingsTotal += t.plumbingFixingsCount;
-    climaFixingsTotal += t.climaFixingsCount;
-  }
-
-  const totalAreaM2 = roundQuantity2(totalAreaDec);
-  const allMep = floorplanProject.mepElements;
+function buildSpecsForBucket(
+  bucket: RoomTakeoffBucket,
+  projectRoomsCount: number,
+  projectTotalSockets: number,
+  projectTotalAreaM2: number
+): DraftFloorplanLineSpec[] {
   const specs: DraftFloorplanLineSpec[] = [];
+  const { floor, zoneName, locationPath } = bucket;
+  const locProps = {
+    levelId: floor.id,
+    levelName: floor.name,
+    zone: zoneName,
+    locationPath,
+  };
+  const safeSlug = bucket.bucketKey.replace(/[^a-zA-Z0-9_-]/g, '');
+  const roomMep = bucket.mepElements;
+  const ceilingNote = bucket.room?.hasFalseCeiling
+    ? 'sobre falso techo'
+    : 'en roza por paramento';
 
   // ── 1. ELECTRICIDAD (REBT) ────────────────────────────────────────────────
-  const elecC1M = roundQuantity2(elecC1GrossDec);
+  const elecC1M = roundQuantity2(bucket.elecC1GrossDec);
   if (elecC1M > 0) {
     specs.push({
-      idKey: 'el-c1',
-      code: 'PL-EL-01',
-      name: 'Canalización y cableado Circuito C1 Alumbrado (1,5 mm²)',
-      description:
-        'Tubo corrugado M16 libre de halógenos y terna de conductores H07Z1-K 3×1,5 mm² según trazado en plano.',
+      idKey: `${safeSlug}-el-c1`,
+      baseCode: 'PL-EL-01',
+      name: `Canalización y cableado Circuito C1 Alumbrado (${zoneName})`,
+      description: `Tubo corrugado M16 libre de halógenos y conductores H07Z1-K 3×1,5 mm² ${ceilingNote} según plano en ${zoneName}.`,
       unit: 'm',
       quantity: elecC1M,
       discipline: 'electricidad',
@@ -256,17 +318,17 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.12,
+      ...locProps,
     });
   }
 
-  const elecC2M = roundQuantity2(elecC2GrossDec);
+  const elecC2M = roundQuantity2(bucket.elecC2GrossDec);
   if (elecC2M > 0) {
     specs.push({
-      idKey: 'el-c2',
-      code: 'PL-EL-02',
-      name: 'Canalización y cableado Circuito C2 Fuerza / Tomas (2,5 mm²)',
-      description:
-        'Tubo corrugado M20 libre de halógenos y terna de conductores H07Z1-K 3×2,5 mm² según trazado en plano.',
+      idKey: `${safeSlug}-el-c2`,
+      baseCode: 'PL-EL-02',
+      name: `Canalización y cableado Circuito C2 Fuerza / Tomas (${zoneName})`,
+      description: `Tubo corrugado M20 libre de halógenos y conductores H07Z1-K 3×2,5 mm² ${ceilingNote} según plano en ${zoneName}.`,
       unit: 'm',
       quantity: elecC2M,
       discipline: 'electricidad',
@@ -277,19 +339,19 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.14,
+      ...locProps,
     });
   }
 
-  const cgmpCount = countMep(allMep, (m) => m.type === 'cgmp');
+  const cgmpCount = countMep(roomMep, (m) => m.type === 'cgmp');
   if (cgmpCount > 0) {
-    const totalSockets = countMep(allMep, (m) => m.type.startsWith('socket_'));
-    const useElevada = floorplanProject.rooms.length >= 6 || totalSockets > 20;
+    const useElevada = projectRoomsCount >= 6 || projectTotalSockets > 20;
     specs.push({
-      idKey: 'el-cgmp',
-      code: 'PL-EL-03',
+      idKey: `${safeSlug}-el-cgmp`,
+      baseCode: 'PL-EL-03',
       name: useElevada
-        ? 'Cuadro General de Mando y Protección CGMP (Electrificación Elevada)'
-        : 'Cuadro General de Mando y Protección CGMP (Electrificación Básica)',
+        ? `Cuadro General CGMP Electrificación Elevada (${zoneName})`
+        : `Cuadro General CGMP Electrificación Básica (${zoneName})`,
       description:
         'Suministro, montaje y conexionado de envolvente CGMP con IGA, diferencial y PIAs según REBT.',
       unit: 'ud',
@@ -304,15 +366,16 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'elec',
       laborHoursPerUnit: 3.5,
+      ...locProps,
     });
   }
 
-  const regCount = countMep(allMep, (m) => m.type === 'junction_box');
+  const regCount = countMep(roomMep, (m) => m.type === 'junction_box');
   if (regCount > 0) {
     specs.push({
-      idKey: 'el-reg',
-      code: 'PL-EL-04',
-      name: 'Cajas de registro y derivación empotradas con bornas',
+      idKey: `${safeSlug}-el-reg`,
+      baseCode: 'PL-EL-04',
+      name: `Cajas de registro y derivación empotradas (${zoneName})`,
       description:
         'Caja empotrable 100×100×45 mm con regletas/bornas de conexión rápida para circuitos C1/C2.',
       unit: 'ud',
@@ -325,6 +388,7 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.35,
+      ...locProps,
     });
   }
 
@@ -413,15 +477,15 @@ export function syncFloorplanToEstimate(
 
   for (const sDef of socketCounts) {
     const qty = countMep(
-      allMep,
+      roomMep,
       (m) => m.type === sDef.type && Boolean(m.ip44) === sDef.ip44
     );
     if (qty > 0) {
       specs.push({
-        idKey: sDef.idKey,
-        code: sDef.code,
-        name: sDef.name,
-        description: `Suministro, caja de mecanismo y conexionado de ${sDef.name.toLowerCase()} según plano.`,
+        idKey: `${safeSlug}-${sDef.idKey}`,
+        baseCode: sDef.code,
+        name: `${sDef.name} (${zoneName})`,
+        description: `Suministro, caja de mecanismo y conexionado en ${zoneName}.`,
         unit: 'ud',
         quantity: qty,
         discipline: 'electricidad',
@@ -429,6 +493,7 @@ export function syncFloorplanToEstimate(
         materials: [{ resourceId: sDef.resourceId, yieldQuantity: 1 }],
         laborTrade: 'elec',
         laborHoursPerUnit: sDef.hours,
+        ...locProps,
       });
     }
   }
@@ -484,13 +549,13 @@ export function syncFloorplanToEstimate(
   ];
 
   for (const mDef of mechanismDefs) {
-    const qty = countMep(allMep, (m) => m.type === mDef.type);
+    const qty = countMep(roomMep, (m) => m.type === mDef.type);
     if (qty > 0) {
       specs.push({
-        idKey: mDef.idKey,
-        code: mDef.code,
-        name: mDef.name,
-        description: `Montaje y conexionado de ${mDef.name.toLowerCase()} en ubicación de plano.`,
+        idKey: `${safeSlug}-${mDef.idKey}`,
+        baseCode: mDef.code,
+        name: `${mDef.name} (${zoneName})`,
+        description: `Montaje y conexionado de ${mDef.name.toLowerCase()} en ${zoneName}.`,
         unit: 'ud',
         quantity: qty,
         discipline: 'electricidad',
@@ -498,17 +563,18 @@ export function syncFloorplanToEstimate(
         materials: [{ resourceId: mDef.resourceId, yieldQuantity: 1 }],
         laborTrade: 'elec',
         laborHoursPerUnit: mDef.hours,
+        ...locProps,
       });
     }
   }
 
-  const lightCount = countMep(allMep, (m) => m.type === 'light_point');
+  const lightCount = countMep(roomMep, (m) => m.type === 'light_point');
   if (lightCount > 0) {
     specs.push({
-      idKey: 'el-light',
-      code: 'PL-EL-14',
-      name: 'Punto de luz y luminaria LED empotrable / techo',
-      description: 'Luminaria LED con driver y conexión desde circuito de alumbrado C1.',
+      idKey: `${safeSlug}-el-light`,
+      baseCode: 'PL-EL-14',
+      name: `Punto de luz y luminaria LED (${zoneName})`,
+      description: `Luminaria LED con driver y conexión desde circuito C1 en ${zoneName}.`,
       unit: 'ud',
       quantity: lightCount,
       discipline: 'electricidad',
@@ -516,15 +582,15 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-lum-downlight', yieldQuantity: 1 }],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.35,
+      ...locProps,
     });
   }
 
-  const ledStrips = allMep.filter((m) => m.type === 'led_strip');
+  const ledStrips = roomMep.filter((m) => m.type === 'led_strip');
   if (ledStrips.length > 0) {
     let ledMetersDec = toDecimal(0);
     for (const st of ledStrips) {
-      const mLen = Math.max(1, (st.lengthCm ?? 150) / 100);
-      ledMetersDec = ledMetersDec.plus(mLen);
+      ledMetersDec = ledMetersDec.plus(Math.max(1, (st.lengthCm ?? 150) / 100));
     }
     const ledMeters = roundQuantity2(ledMetersDec);
     const driverYield = new Decimal(ledStrips.length)
@@ -532,10 +598,10 @@ export function syncFloorplanToEstimate(
       .toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
       .toNumber();
     specs.push({
-      idKey: 'el-led',
-      code: 'PL-EL-15',
-      name: 'Tira LED 24V con perfil de aluminio y driver',
-      description: 'Instalación de tira LED lineal en foseado o mueble con perfil opal y fuente 24V.',
+      idKey: `${safeSlug}-el-led`,
+      baseCode: 'PL-EL-15',
+      name: `Tira LED 24V con perfil aluminio y driver (${zoneName})`,
+      description: `Iluminación lineal LED en ${zoneName} con perfil opal y fuente 24V.`,
       unit: 'm',
       quantity: ledMeters,
       discipline: 'electricidad',
@@ -547,18 +613,18 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.3,
+      ...locProps,
     });
   }
 
   // ── 2. FONTANERÍA, ACS Y EVACUACIÓN (CTE DB-HS 4 / HS 5) ─────────────────
-  const waterAfM = roundQuantity2(waterAfGrossDec);
+  const waterAfM = roundQuantity2(bucket.waterAfGrossDec);
   if (waterAfM > 0) {
     specs.push({
-      idKey: 'fo-af',
-      code: 'PL-FO-01',
-      name: 'Red distribución Agua Fría (AF) multicapa aislado Ø16/20 mm',
-      description:
-        'Tubería multicapa aislada con accesorios de prensar y protección en pasos según trazado en plano.',
+      idKey: `${safeSlug}-fo-af`,
+      baseCode: 'PL-FO-01',
+      name: `Red Agua Fría (AF) multicapa Ø16/20 mm (${zoneName})`,
+      description: `Tubería multicapa aislada con accesorios de prensar en ${zoneName}.`,
       unit: 'm',
       quantity: waterAfM,
       discipline: 'fontaneria',
@@ -569,17 +635,17 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'font',
       laborHoursPerUnit: 0.18,
+      ...locProps,
     });
   }
 
-  const waterAcsM = roundQuantity2(waterAcsGrossDec);
+  const waterAcsM = roundQuantity2(bucket.waterAcsGrossDec);
   if (waterAcsM > 0) {
     specs.push({
-      idKey: 'fo-acs',
-      code: 'PL-FO-02',
-      name: 'Red distribución Agua Caliente Sanitaria (ACS) multicapa aislado Ø20 mm',
-      description:
-        'Tubería multicapa preaislada para ACS con accesorios de prensar según trazado en plano.',
+      idKey: `${safeSlug}-fo-acs`,
+      baseCode: 'PL-FO-02',
+      name: `Red Agua Caliente Sanitaria (ACS) multicapa Ø20 mm (${zoneName})`,
+      description: `Tubería multicapa preaislada para ACS en ${zoneName}.`,
       unit: 'm',
       quantity: waterAcsM,
       discipline: 'fontaneria',
@@ -590,15 +656,16 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'font',
       laborHoursPerUnit: 0.18,
+      ...locProps,
     });
   }
 
-  const afAcsCount = countMep(allMep, (m) => m.type === 'water_af_acs');
+  const afAcsCount = countMep(roomMep, (m) => m.type === 'water_af_acs');
   if (afAcsCount > 0) {
     specs.push({
-      idKey: 'fo-toma-afacs',
-      code: 'PL-FO-03',
-      name: 'Punto de toma de agua fría y caliente (AF+ACS)',
+      idKey: `${safeSlug}-fo-toma-afacs`,
+      baseCode: 'PL-FO-03',
+      name: `Punto de toma de agua fría y caliente AF+ACS (${zoneName})`,
       description:
         'Toma doble AF+ACS empotrada con 2 codos terminales con placa y 2 llaves de escuadra cromadas.',
       unit: 'ud',
@@ -611,15 +678,16 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'font',
       laborHoursPerUnit: 0.55,
+      ...locProps,
     });
   }
 
-  const afOnlyCount = countMep(allMep, (m) => m.type === 'water_af_only');
+  const afOnlyCount = countMep(roomMep, (m) => m.type === 'water_af_only');
   if (afOnlyCount > 0) {
     specs.push({
-      idKey: 'fo-toma-af',
-      code: 'PL-FO-04',
-      name: 'Punto de toma Solo Agua Fría (Solo AF)',
+      idKey: `${safeSlug}-fo-toma-af`,
+      baseCode: 'PL-FO-04',
+      name: `Punto de toma Solo Agua Fría Solo AF (${zoneName})`,
       description:
         'Toma individual Solo AF empotrada con codo terminal con placa y llave de escuadra cromada.',
       unit: 'ud',
@@ -632,13 +700,9 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'font',
       laborHoursPerUnit: 0.35,
+      ...locProps,
     });
   }
-
-  const drainD32M = roundQuantity2(drain32GrossDec);
-  const drainD40M = roundQuantity2(drain40GrossDec.plus(drainFallbackGrossDec));
-  const drainD50M = roundQuantity2(drain50GrossDec);
-  const drainD110M = roundQuantity2(drain110GrossDec);
 
   const drainDiameters: Array<{
     qty: number;
@@ -649,34 +713,34 @@ export function syncFloorplanToEstimate(
     hours: number;
   }> = [
     {
-      qty: drainD32M,
+      qty: roundQuantity2(bucket.drain32GrossDec),
       idKey: 'fo-pvc-32',
       code: 'PL-FO-05',
-      name: 'Red de evacuación PVC serie B Ø32 mm (lavabos / bidés)',
+      name: `Red evacuación PVC serie B Ø32 mm (${zoneName})`,
       resourceId: 'res-pvc-32',
       hours: 0.2,
     },
     {
-      qty: drainD40M,
+      qty: roundQuantity2(bucket.drain40GrossDec),
       idKey: 'fo-pvc-40',
       code: 'PL-FO-06',
-      name: 'Red de evacuación PVC serie B Ø40 mm (duchas / fregaderos)',
+      name: `Red evacuación PVC serie B Ø40 mm (${zoneName})`,
       resourceId: 'res-pvc-40',
       hours: 0.22,
     },
     {
-      qty: drainD50M,
+      qty: roundQuantity2(bucket.drain50GrossDec),
       idKey: 'fo-pvc-50',
       code: 'PL-FO-07',
-      name: 'Red colector evacuación PVC serie B Ø50 mm',
+      name: `Colector evacuación PVC serie B Ø50 mm (${zoneName})`,
       resourceId: 'res-pvc-50',
       hours: 0.25,
     },
     {
-      qty: drainD110M,
+      qty: roundQuantity2(bucket.drain110GrossDec),
       idKey: 'fo-pvc-110',
       code: 'PL-FO-08',
-      name: 'Colector / manguetón evacuación PVC insonorizado Ø110 mm (WC y general)',
+      name: `Colector / manguetón PVC insonorizado Ø110 mm (${zoneName})`,
       resourceId: 'res-pvc-110-bajante',
       hours: 0.35,
     },
@@ -685,10 +749,10 @@ export function syncFloorplanToEstimate(
   for (const dDef of drainDiameters) {
     if (dDef.qty > 0) {
       specs.push({
-        idKey: dDef.idKey,
-        code: dDef.code,
+        idKey: `${safeSlug}-${dDef.idKey}`,
+        baseCode: dDef.code,
         name: dDef.name,
-        description: `Tubería de desagüe y piezas de enlace con pendiente mínima 1,5-2% según árbol CTE DB-HS 5.`,
+        description: `Tubería de desagüe y piezas de enlace con pendiente mínima 1,5-2% según CTE DB-HS 5.`,
         unit: 'm',
         quantity: dDef.qty,
         discipline: 'fontaneria',
@@ -696,17 +760,18 @@ export function syncFloorplanToEstimate(
         materials: [{ resourceId: dDef.resourceId, yieldQuantity: 1 }],
         laborTrade: 'font',
         laborHoursPerUnit: dDef.hours,
+        ...locProps,
       });
     }
   }
 
-  const siphonCount = countMep(allMep, (m) => m.type === 'siphon_box');
+  const siphonCount = countMep(roomMep, (m) => m.type === 'siphon_box');
   if (siphonCount > 0) {
     specs.push({
-      idKey: 'fo-bote',
-      code: 'PL-FO-09',
-      name: 'Bote sifónico empotrable PVC Ø50/110 mm con tapa cromada',
-      description: 'Bote sifónico de baño registrable conectado a ramales Ø32/40 y salida Ø50.',
+      idKey: `${safeSlug}-fo-bote`,
+      baseCode: 'PL-FO-09',
+      name: `Bote sifónico empotrable PVC Ø50/110 mm (${zoneName})`,
+      description: 'Bote sifónico registrable conectado a ramales Ø32/40 y salida Ø50.',
       unit: 'ud',
       quantity: siphonCount,
       discipline: 'fontaneria',
@@ -714,17 +779,21 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-bote-sifonico', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 0.65,
+      ...locProps,
     });
   }
 
-  const downspoutCount = countMep(allMep, (m) => m.type === 'main_drain_downspout');
+  const downspoutCount = countMep(
+    roomMep,
+    (m) => m.type === 'main_drain_downspout'
+  );
   if (downspoutCount > 0) {
     specs.push({
-      idKey: 'fo-bajante',
-      code: 'PL-FO-10',
-      name: 'Bajante / Acometida salida de desagüe principal Ø110 mm',
+      idKey: `${safeSlug}-fo-bajante`,
+      baseCode: 'PL-FO-10',
+      name: `Bajante / Salida desagüe principal Ø110 mm (${zoneName})`,
       description:
-        'Conexión vertical a bajante general de evacuación PVC insonorizado Ø110 mm con derivación.',
+        'Conexión vertical a bajante general de evacuación PVC insonorizado Ø110 mm.',
       unit: 'ud',
       quantity: downspoutCount,
       discipline: 'fontaneria',
@@ -732,16 +801,17 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-pvc-110-bajante', yieldQuantity: 2.6 }],
       laborTrade: 'font',
       laborHoursPerUnit: 1.2,
+      ...locProps,
     });
   }
 
-  const valveCount = countMep(allMep, (m) => m.type === 'shutoff_valve');
+  const valveCount = countMep(roomMep, (m) => m.type === 'shutoff_valve');
   if (valveCount > 0) {
     specs.push({
-      idKey: 'fo-llaves',
-      code: 'PL-FO-11',
-      name: 'Llaves de corte empotradas de estancia (AF / ACS)',
-      description: 'Válvula de corte de esfera empotrable con florón cromado en local húmedo.',
+      idKey: `${safeSlug}-fo-llaves`,
+      baseCode: 'PL-FO-11',
+      name: `Llaves de corte empotradas AF / ACS (${zoneName})`,
+      description: 'Válvula de corte de esfera empotrable con florón cromado.',
       unit: 'ud',
       quantity: valveCount,
       discipline: 'fontaneria',
@@ -749,15 +819,16 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-valve-esfera', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 0.35,
+      ...locProps,
     });
   }
 
-  const boilerCount = countMep(allMep, (m) => m.type === 'boiler_heater');
+  const boilerCount = countMep(roomMep, (m) => m.type === 'boiler_heater');
   if (boilerCount > 0) {
     specs.push({
-      idKey: 'fo-termo',
-      code: 'PL-FO-12',
-      name: 'Termo eléctrico / Productor ACS mural instalado',
+      idKey: `${safeSlug}-fo-termo`,
+      baseCode: 'PL-FO-12',
+      name: `Termo eléctrico / Productor ACS mural (${zoneName})`,
       description: 'Equipo productor de ACS conectado a red AF/ACS con válvula de seguridad.',
       unit: 'ud',
       quantity: boilerCount,
@@ -766,16 +837,17 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-termo_electrico', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 2.5,
+      ...locProps,
     });
   }
 
-  const manifoldCount = countMep(allMep, (m) => m.type === 'manifold');
+  const manifoldCount = countMep(roomMep, (m) => m.type === 'manifold');
   if (manifoldCount > 0) {
     specs.push({
-      idKey: 'fo-colector',
-      code: 'PL-FO-13',
-      name: 'Colector distribuidor de latón AF/ACS con válvulas',
-      description: 'Colector modular de fontanería en armario/registro con válvulas por circuito.',
+      idKey: `${safeSlug}-fo-colector`,
+      baseCode: 'PL-FO-13',
+      name: `Colector distribuidor de latón AF/ACS (${zoneName})`,
+      description: 'Colector modular de fontanería en registro con válvulas por circuito.',
       unit: 'ud',
       quantity: manifoldCount,
       discipline: 'fontaneria',
@@ -783,37 +855,40 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-colector-font', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 1.5,
+      ...locProps,
     });
   }
 
-  if (plumbingFixingsTotal > 0) {
+  if (bucket.plumbingFixingsCount > 0) {
     specs.push({
-      idKey: 'fo-fix',
-      code: 'PL-FO-14',
-      name: 'Fijaciones, grapas y abrazaderas para tubería de fontanería/PVC',
-      description: 'Soportería completa (grapa/abrazadera, taco y tornillo) calculada sobre longitudes reales.',
+      idKey: `${safeSlug}-fo-fix`,
+      baseCode: 'PL-FO-14',
+      name: `Fijaciones, grapas y abrazaderas fontanería/PVC (${zoneName})`,
+      description: 'Soportería completa calculada sobre longitudes reales de tubería.',
       unit: 'ud',
-      quantity: plumbingFixingsTotal,
+      quantity: bucket.plumbingFixingsCount,
       discipline: 'fontaneria',
       normativeReference: 'CTE DB-HS 4 / HS 5',
       materials: [{ resourceId: 'res-fijacion-font', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 0.04,
+      ...locProps,
     });
   }
 
   // ── 3. CLIMATIZACIÓN Y CALEFACCIÓN (RITE) ─────────────────────────────────
-  const splitCount = countMep(allMep, (m) => m.type === 'split_indoor');
-  const climaRefrigM = roundQuantity2(climaRefrigGrossDec);
+  const splitCount = countMep(roomMep, (m) => m.type === 'split_indoor');
+  const climaRefrigM = roundQuantity2(bucket.climaRefrigGrossDec);
 
   if (splitCount > 0) {
-    const estKw = roundQuantity2(toDecimal(Math.max(12, totalAreaM2)).times(0.11));
+    const refAreaM2 = bucket.areaM2 > 0 ? bucket.areaM2 : Math.max(12, projectTotalAreaM2);
+    const estKw = roundQuantity2(toDecimal(Math.max(10, refAreaM2)).times(0.11));
     const estFg = Math.round(estKw * 860);
     specs.push({
-      idKey: 'cl-split',
-      code: 'PL-CL-01',
-      name: 'Unidad interior Split pared Inverter (2,5-3,5 kW)',
-      description: `Suministro e instalación de unidad interior mural con placa de fijación (${totalAreaM2} m², ~${estFg} fg/h).`,
+      idKey: `${safeSlug}-cl-split`,
+      baseCode: 'PL-CL-01',
+      name: `Unidad interior Split pared Inverter (${zoneName})`,
+      description: `Unidad interior mural con placa de fijación en ${zoneName} (${refAreaM2} m², ~${estFg} fg/h).`,
       unit: 'ud',
       quantity: splitCount,
       discipline: 'climatizacion',
@@ -824,19 +899,35 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'frig',
       laborHoursPerUnit: 2.5,
-      roomDimensions:
-        totalAreaM2 > 0
-          ? { areaM2: totalAreaM2, estimatedKw: estKw, estimatedFrigorias: estFg }
-          : undefined,
+      ...locProps,
+      roomDimensions: { areaM2: refAreaM2, estimatedKw: estKw, estimatedFrigorias: estFg },
+    });
+
+    const condMeters = roundQuantity2(
+      toDecimal(Math.max(3 * splitCount, roundQuantity2(bucket.climaRefrigGrossDec.times(0.5))))
+    );
+    specs.push({
+      idKey: `${safeSlug}-cl-cond`,
+      baseCode: 'PL-CL-04',
+      name: `Red de drenaje de condensados PVC/flexible (${zoneName})`,
+      description: `Evacuación de condensados de ${zoneName} con pendiente continua y sifón.`,
+      unit: 'm',
+      quantity: condMeters,
+      discipline: 'climatizacion',
+      normativeReference: 'RITE IT 1.3',
+      materials: [{ resourceId: 'res-clima-drenaje-condensados', yieldQuantity: 1 }],
+      laborTrade: 'frig',
+      laborHoursPerUnit: 0.15,
+      ...locProps,
     });
   }
 
-  const outdoorCount = countMep(allMep, (m) => m.type === 'outdoor_unit');
+  const outdoorCount = countMep(roomMep, (m) => m.type === 'outdoor_unit');
   if (outdoorCount > 0) {
     specs.push({
-      idKey: 'cl-ext',
-      code: 'PL-CL-02',
-      name: 'Unidad condensadora exterior Inverter con soportes y silentblocks',
+      idKey: `${safeSlug}-cl-ext`,
+      baseCode: 'PL-CL-02',
+      name: `Unidad condensadora exterior Inverter (${zoneName})`,
       description: 'Instalación de unidad exterior sobre escuadras antivibratorias, vacío y carga.',
       unit: 'ud',
       quantity: outdoorCount,
@@ -848,15 +939,16 @@ export function syncFloorplanToEstimate(
       ],
       laborTrade: 'frig',
       laborHoursPerUnit: 2.0,
+      ...locProps,
     });
   }
 
   if (climaRefrigM > 0) {
     specs.push({
-      idKey: 'cl-refrig',
-      code: 'PL-CL-03',
-      name: 'Línea frigorífica bitubo cobre aislado 1/4"-3/8"',
-      description: 'Tendido de línea frigorífica y cable de interconexión según recorrido en plano.',
+      idKey: `${safeSlug}-cl-refrig`,
+      baseCode: 'PL-CL-03',
+      name: `Línea frigorífica bitubo cobre aislado (${zoneName})`,
+      description: 'Tendido de línea frigorífica y cable de interconexión según plano.',
       unit: 'm',
       quantity: climaRefrigM,
       discipline: 'climatizacion',
@@ -864,35 +956,17 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-copper-refrig', yieldQuantity: 1 }],
       laborTrade: 'frig',
       laborHoursPerUnit: 0.25,
+      ...locProps,
     });
   }
 
-  if (splitCount > 0) {
-    const condMeters = roundQuantity2(
-      toDecimal(Math.max(3 * splitCount, roundQuantity2(climaRefrigGrossDec.times(0.5))))
-    );
-    specs.push({
-      idKey: 'cl-cond',
-      code: 'PL-CL-04',
-      name: 'Red de drenaje de condensados PVC/flexible Ø20-32 mm',
-      description: 'Evacuación de condensados de unidades interiores con pendiente continua y sifón.',
-      unit: 'm',
-      quantity: condMeters,
-      discipline: 'climatizacion',
-      normativeReference: 'RITE IT 1.3',
-      materials: [{ resourceId: 'res-clima-drenaje-condensados', yieldQuantity: 1 }],
-      laborTrade: 'frig',
-      laborHoursPerUnit: 0.15,
-    });
-  }
-
-  const radiatorCount = countMep(allMep, (m) => m.type === 'radiator');
+  const radiatorCount = countMep(roomMep, (m) => m.type === 'radiator');
   if (radiatorCount > 0) {
     specs.push({
-      idKey: 'cl-rad',
-      code: 'PL-CL-05',
-      name: 'Emisor / Radiador aluminio inyectado con llave y detentor',
-      description: 'Suministro y montaje de radiador sobre soportes murales y valvulería completa.',
+      idKey: `${safeSlug}-cl-rad`,
+      baseCode: 'PL-CL-05',
+      name: `Emisor / Radiador aluminio inyectado (${zoneName})`,
+      description: 'Suministro y montaje de radiador sobre soportes murales con llave y detentor.',
       unit: 'ud',
       quantity: radiatorCount,
       discipline: 'climatizacion',
@@ -900,15 +974,16 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-clima-radiador', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 1.2,
+      ...locProps,
     });
   }
 
-  const climaHeatM = roundQuantity2(climaHeatingGrossDec);
+  const climaHeatM = roundQuantity2(bucket.climaHeatingGrossDec);
   if (climaHeatM > 0) {
     specs.push({
-      idKey: 'cl-heat-pipe',
-      code: 'PL-CL-06',
-      name: 'Tubería multicapa ida y retorno calefacción / climatización',
+      idKey: `${safeSlug}-cl-heat-pipe`,
+      baseCode: 'PL-CL-06',
+      name: `Tubería multicapa ida y retorno calefacción (${zoneName})`,
       description: 'Circuito de distribución térmica aislado según trazado en plano.',
       unit: 'm',
       quantity: climaHeatM,
@@ -917,15 +992,16 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-tubo-multi-16', yieldQuantity: 1 }],
       laborTrade: 'font',
       laborHoursPerUnit: 0.2,
+      ...locProps,
     });
   }
 
-  const thermostatCount = countMep(allMep, (m) => m.type === 'thermostat');
+  const thermostatCount = countMep(roomMep, (m) => m.type === 'thermostat');
   if (thermostatCount > 0) {
     specs.push({
-      idKey: 'cl-term',
-      code: 'PL-CL-07',
-      name: 'Termostato / Cronotermostato digital programable',
+      idKey: `${safeSlug}-cl-term`,
+      baseCode: 'PL-CL-07',
+      name: `Termostato / Cronotermostato digital (${zoneName})`,
       description: 'Control de zona y regulación térmica RITE instalado en pared.',
       unit: 'ud',
       quantity: thermostatCount,
@@ -934,54 +1010,354 @@ export function syncFloorplanToEstimate(
       materials: [{ resourceId: 'res-clima-termostato', yieldQuantity: 1 }],
       laborTrade: 'elec',
       laborHoursPerUnit: 0.45,
+      ...locProps,
     });
   }
 
-  if (climaFixingsTotal > 0) {
+  if (bucket.climaFixingsCount > 0) {
     specs.push({
-      idKey: 'cl-fix',
-      code: 'PL-CL-08',
-      name: 'Fijaciones y abrazaderas isofónicas para líneas de clima',
-      description: 'Abrazaderas, tacos y tornillería calculada por metro lineal de instalación.',
+      idKey: `${safeSlug}-cl-fix`,
+      baseCode: 'PL-CL-08',
+      name: `Fijaciones y abrazaderas isofónicas clima (${zoneName})`,
+      description: 'Abrazaderas, tacos y tornillería calculada sobre longitudes reales.',
       unit: 'ud',
-      quantity: climaFixingsTotal,
+      quantity: bucket.climaFixingsCount,
       discipline: 'climatizacion',
       normativeReference: 'RITE',
       materials: [{ resourceId: 'res-fijacion-clima', yieldQuantity: 1 }],
       laborTrade: 'frig',
       laborHoursPerUnit: 0.04,
+      ...locProps,
     });
   }
 
-  const stamp = Date.now().toString(36);
-  let generatedItems: LineItem[] = specs.map((spec) =>
-    buildLineItemFromSpec(spec, stamp)
+  return specs;
+}
+
+/**
+ * Calcula las mediciones reales por planta y estancia del `FloorplanProject`,
+ * genera partidas trazables y editables en Modo A (`sourceOrigin: 'floorplan'`)
+ * con tarifas Admin / Solo Mano de Obra y recalcula la escalera REA.
+ */
+export function syncFloorplanToEstimate(
+  estimate: Estimate,
+  floorplanProject: FloorplanProject,
+  options: FloorplanSyncOptions = {}
+): FloorplanSyncResult {
+  const mode: FloorplanSyncMode = options.mode ?? 'replace_floorplan_items';
+  const contingencyPercent = floorplanProject.contingencyPercent ?? 10;
+  const laborOnlyMode = Boolean(estimate.financials.laborOnlyMode);
+
+  let totalAreaDec = toDecimal(0);
+  for (const room of floorplanProject.rooms) {
+    totalAreaDec = totalAreaDec.plus(calculatePolygonAreaM2(room.polygon));
+  }
+  const totalAreaM2 = roundQuantity2(totalAreaDec);
+  const projectTotalSockets = countMep(floorplanProject.mepElements, (m) =>
+    m.type.startsWith('socket_')
   );
 
-  // Aplicar tarifas netas de proveedor activo y precio/hora de Admin
+  const allBuckets: RoomTakeoffBucket[] = [];
+
+  for (const floor of floorplanProject.floors) {
+    const fRooms = floorplanProject.rooms.filter((r) => r.floorId === floor.id);
+    const fOpenings = floorplanProject.openings.filter((o) => o.floorId === floor.id);
+    const fMep = floorplanProject.mepElements.filter((m) => m.floorId === floor.id);
+
+    if (fRooms.length === 0 && fMep.length === 0) {
+      continue;
+    }
+
+    const routing = computeFloorplanRouting(
+      floor,
+      fRooms,
+      fOpenings,
+      fMep,
+      contingencyPercent
+    );
+    const t = routing.takeoff.totals;
+
+    const bucketByRoomId = new Map<string, RoomTakeoffBucket>();
+    for (const room of fRooms) {
+      const b = createRoomBucket(
+        `${floor.id}-${room.id}`,
+        floor,
+        room.name,
+        room
+      );
+      bucketByRoomId.set(room.id, b);
+    }
+
+    const generalZoneName =
+      fRooms.length === 0 ? 'Medición General' : 'Distribución General';
+    const generalBucket = createRoomBucket(
+      `${floor.id}-general`,
+      floor,
+      generalZoneName
+    );
+    const floorBuckets = [...bucketByRoomId.values(), generalBucket];
+
+    const mepById = new Map<string, MepElement2D>();
+    for (const el of fMep) {
+      mepById.set(el.id, el);
+      const rId = resolveElementRoomId(el, fRooms);
+      const target = (rId && bucketByRoomId.get(rId)) || generalBucket;
+      target.mepElements.push(el);
+    }
+
+    for (const seg of routing.segments) {
+      const targetEl = seg.toElementId ? mepById.get(seg.toElementId) : undefined;
+      const roomIdFromEl = targetEl ? resolveElementRoomId(targetEl, fRooms) : null;
+      let targetRoomId = seg.wallRef?.roomId ?? roomIdFromEl;
+      if (!targetRoomId && seg.points.length > 0) {
+        const lastPt = seg.points[seg.points.length - 1];
+        targetRoomId =
+          fRooms.find((r) => isPointInPolygon(lastPt, r.polygon))?.id ?? null;
+      }
+
+      const targetBucket =
+        (targetRoomId && bucketByRoomId.get(targetRoomId)) || generalBucket;
+      const grossDec = toDecimal(seg.grossMeters);
+
+      switch (seg.kind) {
+        case 'elec_c1_lighting':
+          targetBucket.elecC1GrossDec = targetBucket.elecC1GrossDec.plus(grossDec);
+          break;
+        case 'elec_c2_sockets':
+          targetBucket.elecC2GrossDec = targetBucket.elecC2GrossDec.plus(grossDec);
+          break;
+        case 'water_af':
+          targetBucket.waterAfGrossDec = targetBucket.waterAfGrossDec.plus(grossDec);
+          break;
+        case 'water_acs':
+          targetBucket.waterAcsGrossDec = targetBucket.waterAcsGrossDec.plus(grossDec);
+          break;
+        case 'drain_pvc': {
+          const diam = seg.diameterMm ?? 40;
+          if (diam === 32) {
+            targetBucket.drain32GrossDec = targetBucket.drain32GrossDec.plus(grossDec);
+          } else if (diam === 50) {
+            targetBucket.drain50GrossDec = targetBucket.drain50GrossDec.plus(grossDec);
+          } else if (diam === 110) {
+            targetBucket.drain110GrossDec = targetBucket.drain110GrossDec.plus(grossDec);
+          } else {
+            targetBucket.drain40GrossDec = targetBucket.drain40GrossDec.plus(grossDec);
+          }
+          break;
+        }
+        case 'clima_refrig':
+          targetBucket.climaRefrigGrossDec =
+            targetBucket.climaRefrigGrossDec.plus(grossDec);
+          break;
+        case 'clima_heating':
+          targetBucket.climaHeatingGrossDec =
+            targetBucket.climaHeatingGrossDec.plus(grossDec);
+          break;
+      }
+    }
+
+    // Reconciliar al céntimo/centímetro con los totales exactos de la planta
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.elecC1GrossM,
+      (b) => b.elecC1GrossDec,
+      (b, v) => {
+        b.elecC1GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.elecC2GrossM,
+      (b) => b.elecC2GrossDec,
+      (b, v) => {
+        b.elecC2GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.waterAfGrossM,
+      (b) => b.waterAfGrossDec,
+      (b, v) => {
+        b.waterAfGrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.waterAcsGrossM,
+      (b) => b.waterAcsGrossDec,
+      (b, v) => {
+        b.waterAcsGrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.drainPvcByDiameter?.d32GrossM ?? 0,
+      (b) => b.drain32GrossDec,
+      (b, v) => {
+        b.drain32GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.drainPvcByDiameter?.d40GrossM ?? t.drainPvcGrossM,
+      (b) => b.drain40GrossDec,
+      (b, v) => {
+        b.drain40GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.drainPvcByDiameter?.d50GrossM ?? 0,
+      (b) => b.drain50GrossDec,
+      (b, v) => {
+        b.drain50GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.drainPvcByDiameter?.d110GrossM ?? 0,
+      (b) => b.drain110GrossDec,
+      (b, v) => {
+        b.drain110GrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.climaRefrigGrossM,
+      (b) => b.climaRefrigGrossDec,
+      (b, v) => {
+        b.climaRefrigGrossDec = v;
+      },
+      generalBucket
+    );
+    distributeTotalDeltaToBuckets(
+      floorBuckets,
+      t.climaHeatingGrossM,
+      (b) => b.climaHeatingGrossDec,
+      (b, v) => {
+        b.climaHeatingGrossDec = v;
+      },
+      generalBucket
+    );
+
+    // Repartir fijaciones proporcionalmente a metros reales de cada estancia
+    const totalPlumbingM = floorBuckets.reduce(
+      (acc, b) =>
+        acc.plus(b.waterAfGrossDec).plus(b.waterAcsGrossDec).plus(b.drain32GrossDec).plus(b.drain40GrossDec).plus(b.drain50GrossDec).plus(b.drain110GrossDec),
+      toDecimal(0)
+    );
+    if (t.plumbingFixingsCount > 0) {
+      let assigned = 0;
+      const eligible = floorBuckets.filter((b) =>
+        b.waterAfGrossDec
+          .plus(b.waterAcsGrossDec)
+          .plus(b.drain32GrossDec)
+          .plus(b.drain40GrossDec)
+          .plus(b.drain50GrossDec)
+          .plus(b.drain110GrossDec)
+          .greaterThan(0)
+      );
+      if (eligible.length === 0 || totalPlumbingM.lessThanOrEqualTo(0)) {
+        generalBucket.plumbingFixingsCount = t.plumbingFixingsCount;
+      } else {
+        eligible.forEach((b, idx) => {
+          if (idx === eligible.length - 1) {
+            b.plumbingFixingsCount = Math.max(0, t.plumbingFixingsCount - assigned);
+          } else {
+            const mSum = b.waterAfGrossDec
+              .plus(b.waterAcsGrossDec)
+              .plus(b.drain32GrossDec)
+              .plus(b.drain40GrossDec)
+              .plus(b.drain50GrossDec)
+              .plus(b.drain110GrossDec);
+            const share = Math.round(
+              mSum.dividedBy(totalPlumbingM).times(t.plumbingFixingsCount).toNumber()
+            );
+            b.plumbingFixingsCount = share;
+            assigned += share;
+          }
+        });
+      }
+    }
+
+    const totalClimaM = floorBuckets.reduce(
+      (acc, b) => acc.plus(b.climaRefrigGrossDec).plus(b.climaHeatingGrossDec),
+      toDecimal(0)
+    );
+    if (t.climaFixingsCount > 0) {
+      let assigned = 0;
+      const eligible = floorBuckets.filter((b) =>
+        b.climaRefrigGrossDec.plus(b.climaHeatingGrossDec).greaterThan(0)
+      );
+      if (eligible.length === 0 || totalClimaM.lessThanOrEqualTo(0)) {
+        generalBucket.climaFixingsCount = t.climaFixingsCount;
+      } else {
+        eligible.forEach((b, idx) => {
+          if (idx === eligible.length - 1) {
+            b.climaFixingsCount = Math.max(0, t.climaFixingsCount - assigned);
+          } else {
+            const mSum = b.climaRefrigGrossDec.plus(b.climaHeatingGrossDec);
+            const share = Math.round(
+              mSum.dividedBy(totalClimaM).times(t.climaFixingsCount).toNumber()
+            );
+            b.climaFixingsCount = share;
+            assigned += share;
+          }
+        });
+      }
+    }
+
+    allBuckets.push(...floorBuckets);
+  }
+
+  const allSpecs: DraftFloorplanLineSpec[] = [];
+  const roomsTouchedSet = new Set<string>();
+
+  for (const bucket of allBuckets) {
+    const bucketSpecs = buildSpecsForBucket(
+      bucket,
+      floorplanProject.rooms.length,
+      projectTotalSockets,
+      totalAreaM2
+    );
+    if (bucketSpecs.length > 0) {
+      if (bucket.room) {
+        roomsTouchedSet.add(bucket.locationPath);
+      }
+      allSpecs.push(...bucketSpecs);
+    }
+  }
+
+  // Numerar códigos secuenciales retrocompatibles (el primero sin sufijo, siguientes .2, .3...)
+  const codeCountMap = new Map<string, number>();
+  const stamp = Date.now().toString(36);
+  let generatedItems: LineItem[] = allSpecs.map((spec) => {
+    const seen = (codeCountMap.get(spec.baseCode) ?? 0) + 1;
+    codeCountMap.set(spec.baseCode, seen);
+    const assignedCode = seen === 1 ? spec.baseCode : `${spec.baseCode}.${seen}`;
+    return buildLineItemFromSpec(
+      spec,
+      assignedCode,
+      stamp,
+      options.adminContext,
+      laborOnlyMode
+    );
+  });
+
   if (options.adminContext) {
     generatedItems = applyAdminCostsToLineItems(
       generatedItems,
-      options.adminContext
+      options.adminContext,
+      { laborOnlyMode }
     ).items;
-  }
-
-  // Respetar modalidad Solo Mano de Obra (materiales a 0 € manteniendo cantidades de acopio)
-  if (estimate.financials.laborOnlyMode) {
-    generatedItems = generatedItems.map((item) => {
-      const nextComps = item.components.map((comp) =>
-        comp.kind === 'material'
-          ? { ...comp, unitCost: 0, totalCost: 0 }
-          : comp
-      );
-      const unitCost = sumMoney(...nextComps.map((c) => c.totalCost));
-      return {
-        ...item,
-        unitCost,
-        totalCost: multiplyMoney(unitCost, item.quantity),
-        components: nextComps,
-      };
-    });
   }
 
   // Fusión idempotente con capítulos existentes
@@ -1025,7 +1401,6 @@ export function syncFloorplanToEstimate(
     };
   }
 
-  // Limpiar capítulos auto-creados del plano que hayan quedado vacíos
   workingChapters = workingChapters.filter(
     (ch) => !(ch.id.startsWith('chap-fp-') && ch.items.length === 0)
   );
@@ -1048,6 +1423,7 @@ export function syncFloorplanToEstimate(
       itemsGenerated: generatedItems.length,
       chaptersTouched: Array.from(chaptersTouchedSet),
       totalFloors: floorplanProject.floors.length,
+      roomsTouched: roomsTouchedSet.size,
       totalAreaM2,
       replacedFloorplanItems,
     },

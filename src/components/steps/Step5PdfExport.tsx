@@ -926,8 +926,12 @@ export function Step5PdfExport({
               </span>
               {workOrderPreviewData.floorplanAnnex && (
                 <span className="block pt-1 font-semibold text-emerald-800 dark:text-emerald-300">
-                  + Anexo Gráfico de Obra: {workOrderPreviewData.floorplanAnnex.snapshots.length} captura(s) PNG y{' '}
-                  {workOrderPreviewData.floorplanAnnex.wallStakeoutRows.length} cota(s) de replanteo pared por pared.
+                  + Anexo Gráfico Automático: {workOrderPreviewData.floorplanAnnex.vectorFloorPlans.length} plano(s) 2D,{' '}
+                  {workOrderPreviewData.floorplanAnnex.vectorElevations.length} alzado(s) de pared con rozas
+                  {workOrderPreviewData.floorplanAnnex.snapshots.length > 0
+                    ? ` y ${workOrderPreviewData.floorplanAnnex.snapshots.length} captura(s) extra`
+                    : ''}
+                  .
                 </span>
               )}
             </div>

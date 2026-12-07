@@ -1,8 +1,12 @@
 import type { InstallerAgent, LegalTerms } from '../../types/domain';
-import type {
-  ActiveSupplierSelections,
-  SupplierCompany,
-  SupplierPriceMatrix,
+import {
+  DEFAULT_LABOR_ONLY_BY_ID,
+  DEFAULT_LABOR_WITH_MATERIALS_BY_ID,
+  type ActiveSupplierSelections,
+  type BaseMarketOverridesMap,
+  type CanonicalLaborRoleId,
+  type SupplierCompany,
+  type SupplierPriceMatrix,
 } from '../../lib/catalog/base-catalog';
 import { ROOM_PRESETS, type RoomPreset } from '../../lib/configurator/room-generator';
 
@@ -12,7 +16,9 @@ const ADMIN_PIN_KEY = 'ribax_admin_pin_hash';
 export interface LaborRateConfig {
   id: string;
   role: string; // 'Oficial 1ª Electricista', 'Oficial 1ª Fontanero', etc.
-  hourlyRate: number; // €/h
+  hourlyRate: number; // €/h (compatibilidad = Obra + Materiales)
+  rateWithMaterials?: number; // €/h Obra + Materiales
+  rateLaborOnly?: number; // €/h Solo Mano de Obra
 }
 
 export interface MaterialOverrideConfig {
@@ -25,10 +31,34 @@ export interface MaterialOverrideConfig {
 }
 
 export const DEFAULT_LABOR_RATES: LaborRateConfig[] = [
-  { id: 'lr-elec', role: 'Oficial 1ª Electricista', hourlyRate: 28.0 },
-  { id: 'lr-font', role: 'Oficial 1ª Fontanero', hourlyRate: 27.5 },
-  { id: 'lr-frig', role: 'Oficial 1ª Frigorista / Climatización', hourlyRate: 32.0 },
-  { id: 'lr-ayud', role: 'Ayudante / Peón', hourlyRate: 22.0 },
+  {
+    id: 'lr-elec',
+    role: 'Oficial 1ª Electricista',
+    hourlyRate: 28.0,
+    rateWithMaterials: 28.0,
+    rateLaborOnly: 37.0,
+  },
+  {
+    id: 'lr-font',
+    role: 'Oficial 1ª Fontanero',
+    hourlyRate: 27.5,
+    rateWithMaterials: 27.5,
+    rateLaborOnly: 36.0,
+  },
+  {
+    id: 'lr-frig',
+    role: 'Oficial 1ª Frigorista / Climatización',
+    hourlyRate: 32.0,
+    rateWithMaterials: 32.0,
+    rateLaborOnly: 42.0,
+  },
+  {
+    id: 'lr-ayud',
+    role: 'Ayudante / Peón',
+    hourlyRate: 22.0,
+    rateWithMaterials: 22.0,
+    rateLaborOnly: 28.0,
+  },
 ];
 
 export interface AdminSettings {
@@ -42,6 +72,7 @@ export interface AdminSettings {
   suppliers?: SupplierCompany[];
   supplierPriceMatrix?: SupplierPriceMatrix;
   activeSupplierSelections?: ActiveSupplierSelections;
+  baseMarketOverrides?: BaseMarketOverridesMap;
 }
 
 export const DEFAULT_LEGAL_TERMS: LegalTerms = {
@@ -72,6 +103,7 @@ const DEFAULT_ADMIN_SETTINGS: AdminSettings = {
   suppliers: [],
   supplierPriceMatrix: {},
   activeSupplierSelections: {},
+  baseMarketOverrides: {},
 };
 
 /**
@@ -143,9 +175,30 @@ export class LocalAdminSettingsService {
     if (!raw) return DEFAULT_ADMIN_SETTINGS;
     try {
       const parsed = JSON.parse(raw);
+      const rawRates: LaborRateConfig[] = Array.isArray(parsed.laborRates)
+        ? parsed.laborRates
+        : DEFAULT_LABOR_RATES;
+      const normalizedLaborRates: LaborRateConfig[] = rawRates.map((lr) => {
+        const canonicalId = lr.id as CanonicalLaborRoleId;
+        const withMat =
+          lr.rateWithMaterials ??
+          lr.hourlyRate ??
+          DEFAULT_LABOR_WITH_MATERIALS_BY_ID[canonicalId] ??
+          28;
+        const laborOnly =
+          lr.rateLaborOnly ?? DEFAULT_LABOR_ONLY_BY_ID[canonicalId] ?? 37;
+        return {
+          ...lr,
+          hourlyRate: withMat,
+          rateWithMaterials: withMat,
+          rateLaborOnly: laborOnly,
+        };
+      });
+
       return {
         ...DEFAULT_ADMIN_SETTINGS,
         ...parsed,
+        laborRates: normalizedLaborRates,
         legalTermsTemplate: {
           ...DEFAULT_LEGAL_TERMS,
           ...(parsed.legalTermsTemplate || {}),
@@ -167,6 +220,11 @@ export class LocalAdminSettingsService {
           parsed.activeSupplierSelections &&
           typeof parsed.activeSupplierSelections === 'object'
             ? parsed.activeSupplierSelections
+            : {},
+        baseMarketOverrides:
+          parsed.baseMarketOverrides &&
+          typeof parsed.baseMarketOverrides === 'object'
+            ? parsed.baseMarketOverrides
             : {},
       };
     } catch {

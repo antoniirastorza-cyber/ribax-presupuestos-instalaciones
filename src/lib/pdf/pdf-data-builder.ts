@@ -44,10 +44,27 @@ import {
   type AdminSettings,
   type MaterialOverrideConfig,
 } from '../../services/storage/admin-settings';
-import { calculatePolygonAreaM2 } from '../../features/floorplan-sandbox/lib/geometry';
-import { resolveRoomHasFalseCeiling } from '../../features/floorplan-sandbox/lib/mep-catalog';
+import {
+  calculatePolygonAreaM2,
+  getPolygonCentroid,
+} from '../../features/floorplan-sandbox/lib/geometry';
+import {
+  MEP_CATALOG_BY_TYPE,
+  resolveRoomHasFalseCeiling,
+} from '../../features/floorplan-sandbox/lib/mep-catalog';
 import { computeFloorplanRouting } from '../../features/floorplan-sandbox/lib/routing-engine';
-import { buildFloorWallElevations } from '../../features/floorplan-sandbox/lib/wall-elevation-builder';
+import {
+  buildFloorWallElevations,
+  type WallElevationSheet,
+} from '../../features/floorplan-sandbox/lib/wall-elevation-builder';
+import type {
+  DrainDiameterMm,
+  MepTrade,
+  OpeningKind,
+  Point2D,
+  RouteLineKind,
+  RoutingMode,
+} from '../../features/floorplan-sandbox/types/floorplan';
 
 // ── TIPOS Y OPCIONES DE PRESENTACIÓN ────────────────────────────────────────
 
@@ -85,10 +102,61 @@ export interface WorkOrderWallStakeoutRow {
   heightFromFloorCm: number;
 }
 
+export interface WorkOrderVectorFloorRoom {
+  id: string;
+  name: string;
+  polygon: Point2D[];
+  centroid: Point2D;
+  areaM2: number;
+  hasFalseCeiling: boolean;
+}
+
+export interface WorkOrderVectorFloorOpening {
+  id: string;
+  kind: OpeningKind;
+  x: number;
+  y: number;
+  widthCm: number;
+}
+
+export interface WorkOrderVectorFloorMepMarker {
+  id: string;
+  shortCode: string;
+  trade: MepTrade;
+  x: number;
+  y: number;
+}
+
+export interface WorkOrderVectorFloorRoute {
+  id: string;
+  trade: MepTrade;
+  kind: RouteLineKind;
+  points: Point2D[];
+  diameterMm?: DrainDiameterMm;
+}
+
+export interface WorkOrderVectorFloorPlan {
+  floorId: string;
+  floorName: string;
+  routingMode: RoutingMode;
+  totalAreaM2: number;
+  rooms: WorkOrderVectorFloorRoom[];
+  openings: WorkOrderVectorFloorOpening[];
+  mepMarkers: WorkOrderVectorFloorMepMarker[];
+  routes: WorkOrderVectorFloorRoute[];
+}
+
+export interface WorkOrderVectorWallElevation {
+  floorName: string;
+  sheet: WallElevationSheet;
+}
+
 export interface WorkOrderFloorplanAnnex {
   summary: FloorplanSummaryMetrics;
   snapshots: FloorplanPdfSnapshotItem[];
   wallStakeoutRows: WorkOrderWallStakeoutRow[];
+  vectorFloorPlans: WorkOrderVectorFloorPlan[];
+  vectorElevations: WorkOrderVectorWallElevation[];
 }
 
 export interface ClientPdfOptions {
@@ -1443,11 +1511,14 @@ export function buildWorkOrderPdfData(
     }));
 
     const wallStakeoutRows: WorkOrderWallStakeoutRow[] = [];
+    const vectorFloorPlans: WorkOrderVectorFloorPlan[] = [];
+    const vectorElevations: WorkOrderVectorWallElevation[] = [];
+
     for (const floor of fp.floors) {
       const fRooms = fp.rooms.filter((r) => r.floorId === floor.id);
       const fOpenings = fp.openings.filter((o) => o.floorId === floor.id);
       const fMep = fp.mepElements.filter((m) => m.floorId === floor.id);
-      if (fRooms.length === 0 || fMep.length === 0) continue;
+      if (fRooms.length === 0 && fMep.length === 0) continue;
 
       const routing = computeFloorplanRouting(
         floor,
@@ -1456,37 +1527,124 @@ export function buildWorkOrderPdfData(
         fMep,
         contingencyPct
       );
-      const sheets = buildFloorWallElevations(
-        floor,
-        fRooms,
-        fOpenings,
-        fMep,
-        routing
-      );
 
-      for (const sheet of sheets) {
-        for (const item of sheet.items) {
-          wallStakeoutRows.push({
-            floorName: stripPricesFromWorkOrderText(floor.name),
+      if (fRooms.length > 0) {
+        let floorAreaDec = toDecimal(0);
+        const vectorRooms: WorkOrderVectorFloorRoom[] = fRooms.map((room) => {
+          const areaM2 = toDecimal(calculatePolygonAreaM2(room.polygon))
+            .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+            .toNumber();
+          floorAreaDec = floorAreaDec.plus(areaM2);
+          return {
+            id: room.id,
+            name: stripPricesFromWorkOrderText(room.name),
+            polygon: room.polygon,
+            centroid: getPolygonCentroid(room.polygon),
+            areaM2,
+            hasFalseCeiling: resolveRoomHasFalseCeiling(room, floor),
+          };
+        });
+
+        vectorFloorPlans.push({
+          floorId: floor.id,
+          floorName: stripPricesFromWorkOrderText(floor.name),
+          routingMode: floor.routingMode ?? 'floor',
+          totalAreaM2: floorAreaDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+          rooms: vectorRooms,
+          openings: fOpenings
+            .filter((op) => op.kind === 'door' || op.kind === 'passage' || op.kind === 'window')
+            .map((op) => ({
+              id: op.id,
+              kind: op.kind,
+              x: op.x,
+              y: op.y,
+              widthCm: op.widthCm,
+            })),
+          mepMarkers: fMep.map((el) => ({
+            id: el.id,
+            shortCode: MEP_CATALOG_BY_TYPE[el.type]?.shortCode ?? 'MEP',
+            trade: el.trade,
+            x: el.x,
+            y: el.y,
+          })),
+          routes: routing.segments
+            .filter((seg) => seg.points.length >= 2)
+            .map((seg) => ({
+              id: seg.id,
+              trade: seg.trade,
+              kind: seg.kind,
+              points: seg.points,
+              diameterMm: seg.diameterMm,
+            })),
+        });
+      }
+
+      if (fRooms.length > 0 && fMep.length > 0) {
+        const sheets = buildFloorWallElevations(
+          floor,
+          fRooms,
+          fOpenings,
+          fMep,
+          routing
+        );
+
+        for (const sheet of sheets) {
+          const sanitizedSheet: WallElevationSheet = {
+            ...sheet,
             roomName: stripPricesFromWorkOrderText(sheet.roomName),
             wallLabel: stripPricesFromWorkOrderText(sheet.wallLabel),
-            ceilingModeLabel: sheet.hasFalseCeiling ? 'Falso techo' : 'Rozas',
-            elementLabel: stripPricesFromWorkOrderText(
-              `${item.shortCode} · ${item.label}`
-            ),
-            circuitOrTubeSpec: stripPricesFromWorkOrderText(item.circuitOrTubeSpec),
-            xFromLeftCm: Math.round(item.xFromLeftCm),
-            heightFromFloorCm: Math.round(item.heightFromFloorCm),
+            openings: sheet.openings.map((op) => ({
+              ...op,
+              label: stripPricesFromWorkOrderText(op.label),
+            })),
+            items: sheet.items.map((it) => ({
+              ...it,
+              label: stripPricesFromWorkOrderText(it.label),
+              circuitOrTubeSpec: stripPricesFromWorkOrderText(it.circuitOrTubeSpec),
+            })),
+            routes: sheet.routes.map((rt) => ({
+              ...rt,
+              label: stripPricesFromWorkOrderText(rt.label),
+            })),
+            sharedChases: sheet.sharedChases.map((sc) => ({
+              ...sc,
+              spec: stripPricesFromWorkOrderText(sc.spec),
+            })),
+          };
+
+          vectorElevations.push({
+            floorName: stripPricesFromWorkOrderText(floor.name),
+            sheet: sanitizedSheet,
           });
+
+          for (const item of sanitizedSheet.items) {
+            wallStakeoutRows.push({
+              floorName: stripPricesFromWorkOrderText(floor.name),
+              roomName: sanitizedSheet.roomName,
+              wallLabel: sanitizedSheet.wallLabel,
+              ceilingModeLabel: sanitizedSheet.hasFalseCeiling ? 'Falso techo' : 'Rozas',
+              elementLabel: `${item.shortCode} · ${item.label}`,
+              circuitOrTubeSpec: item.circuitOrTubeSpec,
+              xFromLeftCm: Math.round(item.xFromLeftCm),
+              heightFromFloorCm: Math.round(item.heightFromFloorCm),
+            });
+          }
         }
       }
     }
 
-    if (snapshots.length > 0 || wallStakeoutRows.length > 0) {
+    if (
+      snapshots.length > 0 ||
+      wallStakeoutRows.length > 0 ||
+      vectorFloorPlans.length > 0 ||
+      vectorElevations.length > 0
+    ) {
       floorplanAnnex = {
         summary: fpSummary,
         snapshots,
         wallStakeoutRows,
+        vectorFloorPlans,
+        vectorElevations,
       };
     }
   }

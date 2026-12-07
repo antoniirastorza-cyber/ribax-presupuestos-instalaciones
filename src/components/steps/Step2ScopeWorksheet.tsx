@@ -45,6 +45,10 @@ import {
   BUILTIN_ASSEMBLIES,
   expandParametricAssembly,
 } from '../../lib/math/assembly-expansion';
+import {
+  applyAdminCostsToLineItems,
+  toggleEstimateLaborOnlyMode,
+} from '../../lib/catalog/base-catalog';
 import { LocalMaterialRepository } from '../../services/storage/local-repository';
 import {
   LocalAdminSettingsService,
@@ -233,10 +237,16 @@ export function Step2ScopeWorksheet({
   }, [onUpdateEstimate]);
 
   const handleSyncFloorplanToEstimate = useCallback(
-    (projectToSync: FloorplanProject, mode: FloorplanSyncMode) => {
+    (
+      projectToSync: FloorplanProject,
+      mode: FloorplanSyncMode,
+      openModeAAfterSync = false
+    ) => {
       let summaryItems = 0;
       let summaryArea = 0;
       let summaryReplaced = 0;
+      let summaryRooms = 0;
+      let touchedChapterIds: string[] = [];
 
       onUpdateEstimate((prev) => {
         const res = syncFloorplanToEstimate(prev, projectToSync, {
@@ -246,13 +256,47 @@ export function Step2ScopeWorksheet({
         summaryItems = res.summary.itemsGenerated;
         summaryArea = res.summary.totalAreaM2;
         summaryReplaced = res.summary.replacedFloorplanItems;
-        return res.estimate;
+        summaryRooms = res.summary.roomsTouched;
+        touchedChapterIds = res.estimate.chapters.map((c) => c.id);
+        if (!openModeAAfterSync) {
+          return res.estimate;
+        }
+        return {
+          ...res.estimate,
+          activeMeasurementMode: 'modeA',
+        };
       });
 
+      if (openModeAAfterSync) {
+        setIsFloorplanMaximized(false);
+        setViewMode('chapters');
+        if (touchedChapterIds.length > 0) {
+          const expandAll: Record<string, boolean> = {};
+          for (const cid of touchedChapterIds) {
+            expandAll[cid] = true;
+          }
+          setExpandedChapters((prev) => ({ ...prev, ...expandAll }));
+        }
+      }
+
       setFloorplanSyncNotice(
-        `Sincronización completada: ${summaryItems} partida(s) calculadas sobre ${summaryArea} m² (${
+        `Sincronización completada: ${summaryItems} partida(s) en ${summaryRooms} estancia(s) reales sobre ${summaryArea} m² (${
           summaryReplaced > 0 ? `${summaryReplaced} partidas del plano actualizadas` : 'tarifas Admin aplicadas'
         }).`
+      );
+    },
+    [adminSettings, onUpdateEstimate]
+  );
+
+  const handleToggleBudgetLaborOnly = useCallback(
+    (nextLaborOnly: boolean) => {
+      onUpdateEstimate((prev) =>
+        toggleEstimateLaborOnlyMode(prev, nextLaborOnly, adminSettings ?? {})
+      );
+      setImportNotification(
+        nextLaborOnly
+          ? 'Modalidad cambiada a Solo Mano de Obra: materiales fijados a 0 € y tarifas €/h de Solo Mano de Obra aplicadas desde Admin.'
+          : 'Modalidad cambiada a Obra Completa (Mat. + MO): precios de material y tarifas €/h de Obra + Materiales aplicados desde Admin.'
       );
     },
     [adminSettings, onUpdateEstimate]
@@ -451,8 +495,14 @@ export function Step2ScopeWorksheet({
         parametricAssemblyId: targetAssembly.id,
       };
 
+      const finalItem = adminSettings
+        ? applyAdminCostsToLineItems([newItem], adminSettings, {
+            laborOnlyMode: Boolean(prev.financials.laborOnlyMode),
+          }).items[0]
+        : newItem;
+
       const updatedChapters = prev.chapters.map((c) =>
-        c.id === targetChapterId ? { ...c, items: [...c.items, newItem] } : c
+        c.id === targetChapterId ? { ...c, items: [...c.items, finalItem] } : c
       );
       return recalculateEstimateFinancials({
         ...prev,
@@ -773,8 +823,8 @@ export function Step2ScopeWorksheet({
           </div>
         </div>
 
-        {/* Selector de Modo de Medición (Modo A vs Modo B 2D/3D) */}
-        <div className="pt-3 border-t border-border/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
+        {/* Selector de Modo de Medición (Modo A vs Modo B 2D/3D) + Modalidad Obra/Solo MO */}
+        <div className="pt-3 border-t border-border/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 min-w-0">
           <div className="inline-flex flex-wrap p-1 rounded-xl bg-muted/50 border border-border gap-1 max-w-full">
             <button
               type="button"
@@ -813,14 +863,45 @@ export function Step2ScopeWorksheet({
             </button>
           </div>
 
-          {estimate.floorplanLastSyncedAt && (
-            <span className="text-[11px] text-muted-foreground">
-              Último volcado plano:{' '}
-              <strong className="text-foreground">
-                {new Date(estimate.floorplanLastSyncedAt).toLocaleString('es-ES')}
-              </strong>
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Conmutador Completo (Mat. + MO) vs Solo Mano de Obra */}
+            <div
+              className="inline-flex p-1 rounded-xl bg-muted/50 border border-border gap-1"
+              title="Conmuta automáticamente entre precios de material + €/h Obra y 0 € materiales + €/h Solo Mano de Obra"
+            >
+              <button
+                type="button"
+                onClick={() => handleToggleBudgetLaborOnly(false)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                  !estimate.financials.laborOnlyMode
+                    ? 'bg-card text-foreground shadow-xs border border-border'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Completo (Mat. + MO)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleBudgetLaborOnly(true)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                  estimate.financials.laborOnlyMode
+                    ? 'bg-sky-600 text-white shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Solo Mano de Obra
+              </button>
+            </div>
+
+            {estimate.floorplanLastSyncedAt && (
+              <span className="text-[11px] text-muted-foreground">
+                Último volcado plano:{' '}
+                <strong className="text-foreground">
+                  {new Date(estimate.floorplanLastSyncedAt).toLocaleString('es-ES')}
+                </strong>
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Nivel 2: Herramientas auxiliares limpiamente envueltas (solo en Modo A) */}
@@ -1948,6 +2029,7 @@ export function Step2ScopeWorksheet({
           chapterName={roomConfigModal.chapterName}
           chapterCode={roomConfigModal.chapterCode}
           locations={buildingLocations}
+          laborOnlyMode={Boolean(estimate.financials.laborOnlyMode)}
           onAddItems={handleAddRoomConfiguredItems}
         />
       )}

@@ -21,7 +21,13 @@ import {
   type FloorplanPdfSnapshotItem,
   type InternalStudyPdfOptions,
   type PdfHeaderMeta,
+  type WorkOrderVectorFloorPlan,
+  type WorkOrderVectorWallElevation,
 } from './pdf-data-builder';
+import type {
+  MepTrade,
+  RouteLineKind,
+} from '../../features/floorplan-sandbox/types/floorplan';
 
 export type PdfDocumentKind = 'client' | 'internal' | 'work_order';
 
@@ -224,6 +230,405 @@ function drawFloorplanSnapshotCard(
   doc.text(s(footerNote), MARGIN_X + 4, y + cardH - 3);
 
   return y + cardH + 4.5;
+}
+
+const ROUTE_VECTOR_COLORS: Record<RouteLineKind, RgbTuple> = {
+  elec_c1_lighting: [234, 88, 12],
+  elec_c2_sockets: [37, 99, 235],
+  water_af: [6, 182, 212],
+  water_acs: [220, 38, 38],
+  drain_pvc: [147, 51, 234],
+  clima_refrig: [16, 185, 129],
+  clima_heating: [217, 119, 6],
+};
+
+const TRADE_MARKER_COLORS: Record<MepTrade, RgbTuple> = {
+  electricidad: [37, 99, 235],
+  fontaneria: [8, 145, 178],
+  climatizacion: [5, 150, 105],
+};
+
+function setPdfDash(doc: jsPDF, pattern: number[]): void {
+  const withDash = doc as jsPDF & {
+    setLineDashPattern?: (dashArray: number[], dashPhase: number) => void;
+  };
+  withDash.setLineDashPattern?.(pattern, 0);
+}
+
+function drawVectorFloorPlan2D(
+  doc: jsPDF,
+  plan: WorkOrderVectorFloorPlan,
+  currentY: number
+): number {
+  const cardH = 112;
+  const y = ensureSpace(doc, currentY, cardH + 4);
+
+  doc.setFillColor(...COLORS.altRow);
+  doc.setDrawColor(...COLORS.border);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, cardH, 1.5, 1.5, 'FD');
+
+  const modeTag =
+    plan.routingMode === 'ceiling'
+      ? 'Modo planta: Falso techo'
+      : 'Modo planta: Rozas / Suelo';
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...COLORS.emerald);
+  doc.text(
+    s(`PLANO 2D VECTORIAL · ${plan.floorName} (${formatNumberEs(plan.totalAreaM2)} m²)`),
+    MARGIN_X + 4,
+    y + 5.2
+  );
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.1);
+  doc.setTextColor(...COLORS.muted);
+  doc.text(s(modeTag), PAGE_WIDTH - MARGIN_X - 4, y + 5.2, { align: 'right' });
+
+  const boxX = MARGIN_X + 4;
+  const boxY = y + 7.5;
+  const boxW = CONTENT_WIDTH - 8;
+  const boxH = 92;
+
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(...COLORS.border);
+  doc.setLineWidth(0.2);
+  doc.rect(boxX, boxY, boxW, boxH, 'FD');
+
+  // Bounding box global de la planta en cm
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const room of plan.rooms) {
+    for (const pt of room.polygon) {
+      minX = Math.min(minX, pt.x);
+      minY = Math.min(minY, pt.y);
+      maxX = Math.max(maxX, pt.x);
+      maxY = Math.max(maxY, pt.y);
+    }
+  }
+  for (const mk of plan.mepMarkers) {
+    minX = Math.min(minX, mk.x);
+    minY = Math.min(minY, mk.y);
+    maxX = Math.max(maxX, mk.x);
+    maxY = Math.max(maxY, mk.y);
+  }
+  if (!Number.isFinite(minX)) {
+    return y + cardH + 4;
+  }
+
+  const spanX = Math.max(100, maxX - minX);
+  const spanY = Math.max(100, maxY - minY);
+  const padMm = 6;
+  const scale = Math.min((boxW - padMm * 2) / spanX, (boxH - padMm * 2) / spanY);
+  const offsetX = boxX + (boxW - spanX * scale) / 2;
+  const offsetY = boxY + (boxH - spanY * scale) / 2;
+  const toPdfX = (wx: number) => offsetX + (wx - minX) * scale;
+  const toPdfY = (wy: number) => offsetY + (wy - minY) * scale;
+
+  // 1. Estancias (polígonos y etiquetas)
+  for (const room of plan.rooms) {
+    if (room.polygon.length < 3) continue;
+    doc.setDrawColor(...COLORS.navy);
+    doc.setLineWidth(0.5);
+    for (let i = 0; i < room.polygon.length; i += 1) {
+      const a = room.polygon[i];
+      const b = room.polygon[(i + 1) % room.polygon.length];
+      doc.line(toPdfX(a.x), toPdfY(a.y), toPdfX(b.x), toPdfY(b.y));
+    }
+
+    const cx = toPdfX(room.centroid.x);
+    const cy = toPdfY(room.centroid.y);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.8);
+    doc.setTextColor(...COLORS.slate);
+    const ftTag = room.hasFalseCeiling ? ' [FT]' : '';
+    doc.text(s(`${room.name}${ftTag}`), cx, cy - 1.2, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6);
+    doc.setTextColor(...COLORS.muted);
+    doc.text(s(`${formatNumberEs(room.areaM2)} m²`), cx, cy + 2.1, {
+      align: 'center',
+    });
+  }
+
+  // 2. Huecos (puertas/ventanas/pasos)
+  for (const op of plan.openings) {
+    const ox = toPdfX(op.x);
+    const oy = toPdfY(op.y);
+    const halfSpan = Math.max(1.2, (op.widthCm * scale) / 2);
+    if (op.kind === 'window') {
+      doc.setDrawColor(14, 165, 233);
+      doc.setLineWidth(0.8);
+      doc.line(ox - halfSpan, oy, ox + halfSpan, oy);
+    } else {
+      doc.setDrawColor(217, 119, 6);
+      doc.setLineWidth(0.75);
+      doc.line(ox - halfSpan, oy, ox + halfSpan, oy);
+    }
+  }
+
+  // 3. Trazados de instalaciones (colores por circuito y grosor por diámetro PVC)
+  for (const route of plan.routes) {
+    const color = ROUTE_VECTOR_COLORS[route.kind] ?? COLORS.slate;
+    doc.setDrawColor(...color);
+    const lineW =
+      route.kind === 'drain_pvc' && (route.diameterMm ?? 40) >= 110
+        ? 0.85
+        : route.kind === 'drain_pvc' && (route.diameterMm ?? 40) >= 50
+          ? 0.55
+          : 0.35;
+    doc.setLineWidth(lineW);
+    for (let i = 0; i < route.points.length - 1; i += 1) {
+      const p1 = route.points[i];
+      const p2 = route.points[i + 1];
+      doc.line(toPdfX(p1.x), toPdfY(p1.y), toPdfX(p2.x), toPdfY(p2.y));
+    }
+  }
+
+  // 4. Marcadores MEP con abreviatura
+  for (const mk of plan.mepMarkers) {
+    const mx = toPdfX(mk.x);
+    const my = toPdfY(mk.y);
+    const color = TRADE_MARKER_COLORS[mk.trade] ?? COLORS.navy;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(...color);
+    doc.setLineWidth(0.3);
+    doc.circle(mx, my, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(4.6);
+    doc.setTextColor(...color);
+    doc.text(s(mk.shortCode), mx, my - 2.1, { align: 'center' });
+  }
+
+  // 5. Leyenda compacta inferior
+  const legendItems: Array<{ label: string; color: RgbTuple }> = [
+    { label: 'C1 Alumbrado', color: ROUTE_VECTOR_COLORS.elec_c1_lighting },
+    { label: 'C2 Enchufes', color: ROUTE_VECTOR_COLORS.elec_c2_sockets },
+    { label: 'AF', color: ROUTE_VECTOR_COLORS.water_af },
+    { label: 'ACS', color: ROUTE_VECTOR_COLORS.water_acs },
+    { label: 'PVC Ø32-110', color: ROUTE_VECTOR_COLORS.drain_pvc },
+    { label: 'Clima', color: ROUTE_VECTOR_COLORS.clima_refrig },
+  ];
+  let lx = MARGIN_X + 4;
+  const ly = y + cardH - 4.2;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  for (const li of legendItems) {
+    doc.setFillColor(...li.color);
+    doc.rect(lx, ly - 2.1, 3, 2.2, 'F');
+    doc.setTextColor(...COLORS.slate);
+    doc.text(s(li.label), lx + 4.2, ly - 0.3);
+    lx += 24;
+  }
+  doc.setTextColor(...COLORS.muted);
+  doc.text('FT = Falso Techo', PAGE_WIDTH - MARGIN_X - 4, ly - 0.3, {
+    align: 'right',
+  });
+
+  return y + cardH + 4.5;
+}
+
+function drawVectorWallElevationCard(
+  doc: jsPDF,
+  entry: WorkOrderVectorWallElevation,
+  currentY: number
+): number {
+  const { floorName, sheet } = entry;
+  const cardH = 74;
+  let y = ensureSpace(doc, currentY, cardH + 18);
+
+  doc.setFillColor(...COLORS.altRow);
+  doc.setDrawColor(...COLORS.border);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(MARGIN_X, y, CONTENT_WIDTH, cardH, 1.5, 1.5, 'FD');
+
+  const roofLabel = sheet.hasFalseCeiling
+    ? `Falso techo (${Math.round(sheet.falseCeilingHeightCm ?? sheet.ceilingHeightCm)} cm)`
+    : 'Sin falso techo (Rozas en pared)';
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...COLORS.navy);
+  doc.text(
+    s(
+      `ALZADO: ${floorName} · ${sheet.roomName} · ${sheet.wallLabel} (${Math.round(sheet.lengthCm)}×${Math.round(sheet.ceilingHeightCm)} cm)`
+    ),
+    MARGIN_X + 4,
+    y + 5
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(...(sheet.hasFalseCeiling ? COLORS.primary : COLORS.amber));
+  doc.text(s(roofLabel), PAGE_WIDTH - MARGIN_X - 4, y + 5, { align: 'right' });
+
+  // Área de dibujo de pared a escala uniforme
+  const drawLeft = MARGIN_X + 14;
+  const drawTop = y + 8.5;
+  const maxW = CONTENT_WIDTH - 20;
+  const maxH = 52;
+  const wallLen = Math.max(40, sheet.lengthCm);
+  const wallH = Math.max(100, sheet.ceilingHeightCm);
+  const scale = Math.min(maxW / wallLen, maxH / wallH);
+  const scaledW = wallLen * scale;
+  const scaledH = wallH * scale;
+  const originX = drawLeft + (maxW - scaledW) / 2;
+  const originTopY = drawTop + (maxH - scaledH) / 2;
+  const toWallX = (xCm: number) => originX + xCm * scale;
+  const toWallY = (zCm: number) => originTopY + (wallH - zCm) * scale;
+
+  // Fondo pared y suelo
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(...COLORS.navy);
+  doc.setLineWidth(0.4);
+  doc.rect(originX, originTopY, scaledW, scaledH, 'FD');
+
+  // Regla vertical de alturas (cm)
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.5);
+  doc.setTextColor(...COLORS.muted);
+  doc.text('0', originX - 2, toWallY(0), { align: 'right' });
+  doc.text(
+    `${Math.round(wallH)} cm`,
+    originX - 2,
+    originTopY + 2,
+    { align: 'right' }
+  );
+
+  // Regla horizontal inferior (longitud desde esquina izquierda)
+  doc.text('0 cm', originX, originTopY + scaledH + 3.5);
+  doc.text(
+    `${Math.round(wallLen)} cm`,
+    originX + scaledW,
+    originTopY + scaledH + 3.5,
+    { align: 'right' }
+  );
+
+  // Línea discontinua de falso techo
+  if (sheet.hasFalseCeiling && sheet.falseCeilingHeightCm) {
+    const ftY = toWallY(sheet.falseCeilingHeightCm);
+    doc.setDrawColor(14, 165, 233);
+    doc.setLineWidth(0.35);
+    setPdfDash(doc, [1.8, 1.3]);
+    doc.line(originX, ftY, originX + scaledW, ftY);
+    setPdfDash(doc, []);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(5.3);
+    doc.setTextColor(14, 165, 233);
+    doc.text(
+      `FT ${Math.round(sheet.falseCeilingHeightCm)} cm`,
+      originX + scaledW + 1.2,
+      ftY + 0.8
+    );
+  }
+
+  // Bandas de roza compartida M16+M20
+  for (const sc of sheet.sharedChases) {
+    const sx = toWallX(sc.xFromLeftCm);
+    const yTop = toWallY(sc.topZCm);
+    const yBot = toWallY(sc.bottomZCm);
+    doc.setDrawColor(245, 158, 11);
+    doc.setLineWidth(1.5);
+    doc.line(sx, yTop, sx, yBot);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(4.8);
+    doc.setTextColor(180, 83, 9);
+    doc.text('M16+M20', sx, Math.max(originTopY + 2.5, yTop - 1), {
+      align: 'center',
+    });
+  }
+
+  // Huecos (puertas / pasos / ventanas)
+  for (const op of sheet.openings) {
+    const leftCm = Math.max(0, op.xFromLeftCm - op.widthCm / 2);
+    const wCm = Math.min(wallLen - leftCm, op.widthCm);
+    const rx = toWallX(leftCm);
+    const ry = toWallY(op.sillHeightCm + op.heightCm);
+    const rw = Math.max(2, wCm * scale);
+    const rh = Math.max(2, op.heightCm * scale);
+    doc.setFillColor(241, 245, 249);
+    doc.setDrawColor(148, 163, 184);
+    doc.setLineWidth(0.25);
+    doc.rect(rx, ry, rw, rh, 'FD');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5);
+    doc.setTextColor(...COLORS.muted);
+    doc.text(s(op.label), rx + rw / 2, ry + rh / 2 + 1, { align: 'center' });
+  }
+
+  // Rozas y tuberías en pared
+  for (const rt of sheet.routes) {
+    if (rt.pointsXZ.length < 2) continue;
+    const color = ROUTE_VECTOR_COLORS[rt.kind] ?? COLORS.slate;
+    doc.setDrawColor(...color);
+    const lw =
+      rt.kind === 'drain_pvc' && (rt.diameterMm ?? 40) >= 110 ? 0.9 : 0.45;
+    doc.setLineWidth(lw);
+    for (let i = 0; i < rt.pointsXZ.length - 1; i += 1) {
+      const a = rt.pointsXZ[i];
+      const b = rt.pointsXZ[i + 1];
+      doc.line(toWallX(a.xCm), toWallY(a.zCm), toWallX(b.xCm), toWallY(b.zCm));
+    }
+  }
+
+  // Marcadores y cotas X / h de mecanismos, tomas y bajantes
+  for (const item of sheet.items) {
+    const ix = toWallX(item.xFromLeftCm);
+    const iy = toWallY(item.heightFromFloorCm);
+    const color = TRADE_MARKER_COLORS[item.trade] ?? COLORS.navy;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(...color);
+    doc.setLineWidth(0.35);
+    doc.rect(ix - 1.6, iy - 1.4, 3.2, 2.8, 'FD');
+
+    const codeLabel = item.diameterMm
+      ? `${item.shortCode} Ø${item.diameterMm}`
+      : item.shortCode;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(4.9);
+    doc.setTextColor(...color);
+    doc.text(s(codeLabel), ix, iy - 2.2, { align: 'center' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(4.5);
+    doc.setTextColor(...COLORS.slate);
+    doc.text(
+      `X=${Math.round(item.xFromLeftCm)} h=${Math.round(item.heightFromFloorCm)}`,
+      ix,
+      iy + 3.8,
+      { align: 'center' }
+    );
+  }
+
+  y += cardH + 2;
+
+  if (sheet.items.length > 0) {
+    const itemRows: RowInput[] = sheet.items.map((item) => [
+      s(`${item.shortCode} · ${item.label}`),
+      s(item.circuitOrTubeSpec),
+      s(`${Math.round(item.xFromLeftCm)} cm`),
+      s(`${Math.round(item.heightFromFloorCm)} cm`),
+    ]);
+
+    y =
+      runAutoTable(doc, {
+        startY: y,
+        head: [['Elemento', 'Circuito / Tubo', 'X izq. (cm)', 'Altura (cm)']],
+        body: itemRows,
+        styles: { fontSize: 6.9, cellPadding: 1.4 },
+        headStyles: { fillColor: COLORS.slate, textColor: COLORS.white, fontStyle: 'bold' },
+        columnStyles: {
+          0: { cellWidth: 46, fontStyle: 'bold' },
+          1: { cellWidth: 'auto' },
+          2: { cellWidth: 23, halign: 'right', fontStyle: 'bold' },
+          3: { cellWidth: 23, halign: 'right', fontStyle: 'bold' },
+        },
+      }) + 5;
+  } else {
+    y += 3;
+  }
+
+  return y;
 }
 
 function drawDocumentHeader(
@@ -1665,7 +2070,9 @@ export function generateWorkOrderPdf(
   // 5. ANEXO TÉCNICO DE OBRA: PLANOS Y ALZADOS DE REPLANTEO (ESTRICTAMENTE 0 €)
   if (
     data.floorplanAnnex &&
-    (data.floorplanAnnex.snapshots.length > 0 ||
+    (data.floorplanAnnex.vectorFloorPlans.length > 0 ||
+      data.floorplanAnnex.vectorElevations.length > 0 ||
+      data.floorplanAnnex.snapshots.length > 0 ||
       data.floorplanAnnex.wallStakeoutRows.length > 0)
   ) {
     doc.addPage();
@@ -1694,17 +2101,23 @@ export function generateWorkOrderPdf(
     doc.text(s(summaryLine), MARGIN_X + 4, y + 6.3);
     y += 13;
 
-    for (const snap of data.floorplanAnnex.snapshots) {
-      y = drawFloorplanSnapshotCard(
-        doc,
-        snap,
-        y,
-        COLORS.emerald,
-        `${data.meta.referenceNumber} · Hoja técnica de replanteo en obra (sin precios)`
-      );
+    // 5.1 Planos 2D vectoriales automáticos por planta (sin requerir capturas manuales)
+    for (const plan of data.floorplanAnnex.vectorFloorPlans) {
+      y = drawVectorFloorPlan2D(doc, plan, y);
     }
 
-    if (data.floorplanAnnex.wallStakeoutRows.length > 0) {
+    // 5.2 Alzados gráficos de pared con rozas, tuberías y tabla de replanteo por pared
+    if (data.floorplanAnnex.vectorElevations.length > 0) {
+      y = drawSectionHeading(
+        doc,
+        'Alzados Gráficos de Pared, Rozas y Replanteo para el Operario',
+        y,
+        COLORS.emerald
+      );
+      for (const elev of data.floorplanAnnex.vectorElevations) {
+        y = drawVectorWallElevationCard(doc, elev, y);
+      }
+    } else if (data.floorplanAnnex.wallStakeoutRows.length > 0) {
       y = ensureSpace(doc, y, 18);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(9);
@@ -1725,30 +2138,50 @@ export function generateWorkOrderPdf(
         s(`${row.heightFromFloorCm} cm`),
       ]);
 
-      runAutoTable(doc, {
-        startY: y,
-        head: [
-          [
-            'Pared / Estancia',
-            'Techo',
-            'Elemento',
-            'Circuito / Tubo',
-            'Desde esq. izq.',
-            'Altura suelo',
+      y =
+        runAutoTable(doc, {
+          startY: y,
+          head: [
+            [
+              'Pared / Estancia',
+              'Techo',
+              'Elemento',
+              'Circuito / Tubo',
+              'Desde esq. izq.',
+              'Altura suelo',
+            ],
           ],
-        ],
-        body: stakeoutBody,
-        styles: { fontSize: 7.1, cellPadding: 1.6 },
-        headStyles: { fillColor: COLORS.emerald, textColor: COLORS.white, fontStyle: 'bold' },
-        columnStyles: {
-          0: { cellWidth: 42, fontStyle: 'bold' },
-          1: { cellWidth: 19, halign: 'center' },
-          2: { cellWidth: 38 },
-          3: { cellWidth: 'auto' },
-          4: { cellWidth: 21, halign: 'right', fontStyle: 'bold' },
-          5: { cellWidth: 20, halign: 'right', fontStyle: 'bold' },
-        },
-      });
+          body: stakeoutBody,
+          styles: { fontSize: 7.1, cellPadding: 1.6 },
+          headStyles: { fillColor: COLORS.emerald, textColor: COLORS.white, fontStyle: 'bold' },
+          columnStyles: {
+            0: { cellWidth: 42, fontStyle: 'bold' },
+            1: { cellWidth: 19, halign: 'center' },
+            2: { cellWidth: 38 },
+            3: { cellWidth: 'auto' },
+            4: { cellWidth: 21, halign: 'right', fontStyle: 'bold' },
+            5: { cellWidth: 20, halign: 'right', fontStyle: 'bold' },
+          },
+        }) + 5;
+    }
+
+    // 5.3 Capturas adicionales guardadas en la galería (3D Rayos X u otras vistas extra)
+    if (data.floorplanAnnex.snapshots.length > 0) {
+      y = drawSectionHeading(
+        doc,
+        'Vistas 3D Rayos X y Capturas Adicionales de Galería',
+        y,
+        COLORS.emerald
+      );
+      for (const snap of data.floorplanAnnex.snapshots) {
+        y = drawFloorplanSnapshotCard(
+          doc,
+          snap,
+          y,
+          COLORS.emerald,
+          `${data.meta.referenceNumber} · Vista técnica de obra (sin precios)`
+        );
+      }
     }
   }
 

@@ -20,6 +20,7 @@ import {
 import type { Chapter, Discipline, Estimate } from '../../types/domain';
 import { cn } from '../../lib/utils';
 import { formatCurrency, roundMoney, toDecimal } from '../../lib/math/money';
+import { getEffectiveLaborRate } from '../../lib/catalog/base-catalog';
 import {
   LocalAdminSettingsService,
   DEFAULT_LABOR_RATES,
@@ -129,19 +130,18 @@ export function ImportMeasurementDocModal({
     !estimate.client.nifCif.trim().toUpperCase().startsWith('H');
 
   const tradeRates = useMemo(() => {
-    const rates = adminSettings?.laborRates ?? DEFAULT_LABOR_RATES;
-    const findRate = (id: string, regex: RegExp, fallback: number): number =>
-      rates.find((r) => r.id === id || regex.test(r.role))?.hourlyRate ?? fallback;
-    const electrician = findRate('lr-elec', /electric/i, 28);
-    const plumber = findRate('lr-font', /fontan/i, 27.5);
-    const hvac = findRate('lr-frig', /frigor|clima/i, 32);
+    const config = { laborRates: adminSettings?.laborRates ?? DEFAULT_LABOR_RATES };
+    const isLaborOnly = importMode === 'labor_only';
+    const electrician = getEffectiveLaborRate(config, 'lr-elec', isLaborOnly);
+    const plumber = getEffectiveLaborRate(config, 'lr-font', isLaborOnly);
+    const hvac = getEffectiveLaborRate(config, 'lr-frig', isLaborOnly);
     return {
       electricidad: electrician,
       fontaneria: plumber,
       climatizacion: hvac,
       general: plumber,
     };
-  }, [adminSettings]);
+  }, [adminSettings, importMode]);
 
   const resetAll = () => {
     setWizardStep(1);
