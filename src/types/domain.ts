@@ -13,6 +13,15 @@ export type LineItemSourceOrigin =
   | 'measurement_import'
   | 'floorplan';
 export type MeasurementWorkspaceMode = 'modeA' | 'modeB';
+export type EstimateStepNumber = 1 | 2 | 3 | 4 | 5;
+export type EstimateStatus =
+  | 'draft'
+  | 'sent'
+  | 'reviewed'
+  | 'approved'
+  | 'rejected'
+  | 'in_progress'
+  | 'completed';
 
 export interface RoomDimensions {
   areaM2?: number;
@@ -309,7 +318,8 @@ export interface TechnicalAuditState {
 export interface Estimate {
   id: string;
   version: number;
-  status: 'draft' | 'reviewed' | 'approved' | 'rejected' | 'in_progress' | 'completed';
+  status: EstimateStatus;
+  lastActiveStep?: EstimateStepNumber;
   project: ProjectInfo;
   client: ClientAgent;
   installer: InstallerAgent;

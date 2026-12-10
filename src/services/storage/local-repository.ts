@@ -76,6 +76,62 @@ async function getDb(): Promise<IDBPDatabase<RibaxDBSchema> | null> {
 
 // ── ESTIMATES REPOSITORY ───────────────────────────────────────────────────
 
+function getEstimateSortTime(est: Estimate): number {
+  const raw = est.project?.updatedAt || est.project?.createdAt || '';
+  const ts = Date.parse(raw);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function buildDuplicatedEstimate(
+  source: Estimate,
+  existingReferenceNumbers: string[] = []
+): Estimate {
+  const cloned = JSON.parse(JSON.stringify(source)) as Estimate;
+  const nowIso = new Date().toISOString();
+  const year = new Date().getFullYear();
+  const usedRefs = new Set(
+    existingReferenceNumbers.map((r) => r.trim().toUpperCase())
+  );
+
+  let nextRef = '';
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const suffix = Math.floor(Math.random() * 900 + 100);
+    const candidate = `PRE-${year}-${suffix}`;
+    if (!usedRefs.has(candidate)) {
+      nextRef = candidate;
+      break;
+    }
+  }
+  if (!nextRef) {
+    nextRef = `PRE-${year}-${Date.now().toString().slice(-4)}`;
+  }
+
+  const randId = Math.floor(Math.random() * 10000);
+  const stamp = Date.now();
+  const rawTitle = (cloned.project?.title || '').trim();
+  const nextTitle = rawTitle
+    ? rawTitle.endsWith('(Copia)')
+      ? rawTitle
+      : `${rawTitle} (Copia)`
+    : '';
+
+  return {
+    ...cloned,
+    id: `est-${stamp}-${randId}`,
+    version: 1,
+    status: 'draft',
+    lastActiveStep: cloned.lastActiveStep ?? 1,
+    project: {
+      ...cloned.project,
+      id: `proj-${stamp}-${randId}`,
+      referenceNumber: nextRef,
+      title: nextTitle,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  };
+}
+
 export class LocalEstimateRepository implements IEstimateRepository {
   async getById(id: string): Promise<Estimate | null> {
     const db = await getDb();
@@ -94,6 +150,13 @@ export class LocalEstimateRepository implements IEstimateRepository {
     return Array.from(globalMemoryStore.estimates.values());
   }
 
+  async listEstimates(): Promise<Estimate[]> {
+    const all = await this.listAll();
+    return [...all].sort(
+      (a, b) => getEstimateSortTime(b) - getEstimateSortTime(a)
+    );
+  }
+
   async save(estimate: Estimate): Promise<void> {
     const db = await getDb();
     if (db) {
@@ -101,6 +164,36 @@ export class LocalEstimateRepository implements IEstimateRepository {
     } else {
       globalMemoryStore.estimates.set(estimate.id, estimate);
     }
+  }
+
+  async duplicateEstimate(sourceId: string): Promise<Estimate | null> {
+    const source = await this.getById(sourceId);
+    if (!source) return null;
+    const all = await this.listAll();
+    const duplicated = buildDuplicatedEstimate(
+      source,
+      all.map((e) => e.project.referenceNumber)
+    );
+    await this.save(duplicated);
+    return duplicated;
+  }
+
+  async updateEstimateStatus(
+    id: string,
+    status: Estimate['status']
+  ): Promise<Estimate | null> {
+    const target = await this.getById(id);
+    if (!target) return null;
+    const updated: Estimate = {
+      ...target,
+      status,
+      project: {
+        ...target.project,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    await this.save(updated);
+    return updated;
   }
 
   async delete(id: string): Promise<void> {
@@ -111,6 +204,40 @@ export class LocalEstimateRepository implements IEstimateRepository {
       globalMemoryStore.estimates.delete(id);
     }
   }
+
+  async deleteEstimate(id: string): Promise<void> {
+    await this.delete(id);
+  }
+}
+
+const defaultEstimateRepo = new LocalEstimateRepository();
+
+export function listEstimates(
+  repo: LocalEstimateRepository = defaultEstimateRepo
+): Promise<Estimate[]> {
+  return repo.listEstimates();
+}
+
+export function duplicateEstimate(
+  sourceId: string,
+  repo: LocalEstimateRepository = defaultEstimateRepo
+): Promise<Estimate | null> {
+  return repo.duplicateEstimate(sourceId);
+}
+
+export function updateEstimateStatus(
+  id: string,
+  status: Estimate['status'],
+  repo: LocalEstimateRepository = defaultEstimateRepo
+): Promise<Estimate | null> {
+  return repo.updateEstimateStatus(id, status);
+}
+
+export function deleteEstimate(
+  id: string,
+  repo: LocalEstimateRepository = defaultEstimateRepo
+): Promise<void> {
+  return repo.deleteEstimate(id);
 }
 
 // ── MATERIALS REPOSITORY ───────────────────────────────────────────────────

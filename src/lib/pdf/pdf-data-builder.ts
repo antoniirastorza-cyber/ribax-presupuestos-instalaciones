@@ -453,6 +453,7 @@ const GAMA_LABELS: Record<MechanismGama, string> = {
 
 const STATUS_LABELS: Record<Estimate['status'], string> = {
   draft: 'Borrador',
+  sent: 'Enviado',
   reviewed: 'Revisado',
   approved: 'Aprobado',
   rejected: 'Rechazado',

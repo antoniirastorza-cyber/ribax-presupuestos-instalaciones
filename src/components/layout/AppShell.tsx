@@ -7,6 +7,12 @@ import {
   Wrench,
   Lock,
   Unlock,
+  FolderOpen,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  LogOut,
+  Settings,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
 import { Stepper } from './Stepper';
@@ -16,13 +22,35 @@ import { Step3MarginsAndTax } from '../steps/Step3MarginsAndTax';
 import { Step4TechnicalAudit } from '../steps/Step4TechnicalAudit';
 import { Step5PdfExport } from '../steps/Step5PdfExport';
 import { AdminModal, type AdminTabId } from '../modals/AdminModal';
-import type { Estimate, InstallerAgent } from '../../types/domain';
+import { EstimatesManagerModal } from '../modals/EstimatesManagerModal';
+import type {
+  Estimate,
+  EstimateStatus,
+  EstimateStepNumber,
+  InstallerAgent,
+} from '../../types/domain';
 import {
   LocalEstimateRepository,
   LocalSettingsRepository,
 } from '../../services/storage/local-repository';
-import { LocalAdminSettingsService } from '../../services/storage/admin-settings';
+import {
+  LocalAdminSettingsService,
+} from '../../services/storage/admin-settings';
 import { applyAdminCostsToEstimate } from '../../lib/catalog/base-catalog';
+import {
+  deleteEstimateFromCloud,
+  formatCloudAuthError,
+  getStoredFirebaseConfig,
+  pushAdminSettingsToCloud,
+  pushEstimateToCloud,
+  signInWithGoogleCloud,
+  signOutCloud,
+  subscribeToCloudAuth,
+  syncAllWithCloud,
+  type CloudSyncStatus,
+  type CloudUserProfile,
+} from '../../lib/cloud/firebase-sync';
+import { cn } from '../../lib/utils';
 
 const estimateRepo = new LocalEstimateRepository();
 const settingsRepo = new LocalSettingsRepository();
@@ -39,6 +67,7 @@ function createEmptyEstimate(defaultInstaller?: InstallerAgent): Estimate {
     id: `est-${Date.now()}`,
     version: 1,
     status: 'draft',
+    lastActiveStep: 1,
     project: {
       id: `proj-${Date.now()}`,
       referenceNumber: `PRE-${year}-${randomSuffix}`,
@@ -100,8 +129,10 @@ function createEmptyEstimate(defaultInstaller?: InstallerAgent): Estimate {
 }
 
 export function AppShell() {
-  const [currentStep, setCurrentStep] = useState(1);
+  const [currentStep, setCurrentStep] = useState<EstimateStepNumber>(1);
   const [estimate, setEstimate] = useState<Estimate | null>(null);
+  const [savedEstimates, setSavedEstimates] = useState<Estimate[]>([]);
+  const [isEstimatesModalOpen, setIsEstimatesModalOpen] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [isLoading, setIsLoading] = useState(true);
   const [isAdminModalOpen, setIsAdminModalOpen] = useState(false);
@@ -111,12 +142,148 @@ export function AppShell() {
   const [adminSettingsVersion, setAdminSettingsVersion] = useState(0);
   const [installerCompanies, setInstallerCompanies] = useState<InstallerAgent[]>([]);
   const [defaultInstallerCompanyId, setDefaultInstallerCompanyId] = useState<string | null>(null);
+
+  // Cloud sync states (Firebase Auth + Firestore)
+  const [cloudConfigVersion, setCloudConfigVersion] = useState(0);
+  const [hasCloudConfig, setHasCloudConfig] = useState<boolean>(() =>
+    Boolean(getStoredFirebaseConfig())
+  );
+  const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() =>
+    getStoredFirebaseConfig() ? 'signed_out' : 'unconfigured'
+  );
+  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [isCloudMenuOpen, setIsCloudMenuOpen] = useState(false);
+
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cloudPushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const estimateRef = useRef<Estimate | null>(null);
+  const cloudUserRef = useRef<CloudUserProfile | null>(null);
+  const deletedEstimateIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    estimateRef.current = estimate;
+  }, [estimate]);
+
+  useEffect(() => {
+    cloudUserRef.current = cloudUser;
+  }, [cloudUser]);
+
+  const refreshSavedEstimates = useCallback(async () => {
+    try {
+      const list = await estimateRepo.listEstimates();
+      setSavedEstimates(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
 
   const openAdminAtTab = useCallback((tab: AdminTabId) => {
     setAdminInitialTab(tab);
     setIsAdminModalOpen(true);
+    setIsCloudMenuOpen(false);
   }, []);
+
+  const scheduleCloudEstimatePush = useCallback((est: Estimate) => {
+    const user = cloudUserRef.current;
+    if (!user || !getStoredFirebaseConfig()) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setCloudStatus('offline');
+      return;
+    }
+
+    if (cloudPushTimeoutRef.current) {
+      clearTimeout(cloudPushTimeoutRef.current);
+    }
+
+    cloudPushTimeoutRef.current = setTimeout(async () => {
+      try {
+        setCloudStatus('syncing');
+        await pushEstimateToCloud(user.uid, est);
+        setCloudStatus('synced');
+        setCloudLastSyncedAt(new Date().toISOString());
+        setCloudError(null);
+      } catch (err) {
+        console.warn('Error sincronizando presupuesto con la nube:', err);
+        setCloudStatus(
+          typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
+        );
+        setCloudError(formatCloudAuthError(err));
+      }
+    }, 1500);
+  }, []);
+
+  const handleCloudSyncNow = useCallback(
+    async (explicitUser?: CloudUserProfile | null) => {
+      const targetUser = explicitUser ?? cloudUserRef.current;
+      if (!targetUser || !getStoredFirebaseConfig()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setCloudStatus('offline');
+        return;
+      }
+
+      setCloudStatus('syncing');
+      setCloudError(null);
+
+      try {
+        const [localList, localAdmin] = await Promise.all([
+          estimateRepo.listEstimates(),
+          adminService.getAdminSettings(),
+        ]);
+        const result = await syncAllWithCloud(
+          targetUser.uid,
+          localList,
+          localAdmin,
+          deletedEstimateIdsRef.current
+        );
+
+        for (const remoteEst of result.toSaveLocally) {
+          await estimateRepo.save(remoteEst);
+        }
+
+        const currentActive = estimateRef.current;
+        if (currentActive) {
+          const matchedMerged = result.mergedEstimates.find(
+            (m) => m.id === currentActive.id
+          );
+          if (
+            matchedMerged &&
+            result.toSaveLocally.some((s) => s.id === currentActive.id)
+          ) {
+            setEstimate(matchedMerged);
+            if (matchedMerged.lastActiveStep) {
+              setCurrentStep(matchedMerged.lastActiveStep);
+            }
+          }
+        }
+
+        if (!result.adminChangedLocally && result.mergedAdmin) {
+          await adminService.saveAdminSettings(result.mergedAdmin, {
+            preserveUpdatedAt: true,
+          });
+          setInstallerCompanies(result.mergedAdmin.installerCompanies ?? []);
+          setDefaultInstallerCompanyId(
+            result.mergedAdmin.defaultInstallerCompanyId ?? null
+          );
+          setIsInstallerLocked(result.mergedAdmin.lockInstallerCompanyData);
+          setAdminSettingsVersion((v) => v + 1);
+        }
+
+        setSavedEstimates(result.mergedEstimates);
+        setCloudStatus('synced');
+        setCloudLastSyncedAt(result.syncedAt);
+      } catch (err) {
+        console.error('Error en sincronización completa con la nube:', err);
+        setCloudStatus(
+          typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
+        );
+        setCloudError(formatCloudAuthError(err));
+      }
+    },
+    []
+  );
 
   // Load active estimate from IndexedDB on startup
   useEffect(() => {
@@ -148,7 +315,10 @@ export function AppShell() {
           companies[0] ??
           settings.defaultInstallerProfile;
 
-        const activeId = typeof localStorage !== 'undefined' ? localStorage.getItem(ACTIVE_ESTIMATE_KEY) : null;
+        const activeId =
+          typeof localStorage !== 'undefined'
+            ? localStorage.getItem(ACTIVE_ESTIMATE_KEY)
+            : null;
 
         let loaded: Estimate | null = null;
         if (activeId) {
@@ -156,9 +326,9 @@ export function AppShell() {
         }
 
         if (!loaded) {
-          const list = await estimateRepo.listAll();
+          const list = await estimateRepo.listEstimates();
           if (list.length > 0) {
-            loaded = list[list.length - 1];
+            loaded = list[0];
           }
         }
 
@@ -180,6 +350,8 @@ export function AppShell() {
           localStorage.setItem(ACTIVE_ESTIMATE_KEY, loaded.id);
         }
         setEstimate(loaded);
+        setCurrentStep(loaded.lastActiveStep ?? 1);
+        await refreshSavedEstimates();
       } catch (err) {
         console.error('Error al inicializar repositorio local:', err);
         setEstimate((prev) => prev ?? createEmptyEstimate());
@@ -190,28 +362,91 @@ export function AppShell() {
     }
 
     init();
-  }, []);
+  }, [refreshSavedEstimates]);
+
+  // Subscribe lazily to Firebase Auth when configured
+  useEffect(() => {
+    if (!hasCloudConfig) {
+      return () => {};
+    }
+    let active = true;
+    let unsubscribeAuth: (() => void) | undefined;
+
+    subscribeToCloudAuth((user) => {
+      if (!active) return;
+      setCloudUser(user);
+      if (user) {
+        void handleCloudSyncNow(user);
+      } else {
+        setCloudStatus('signed_out');
+      }
+    })
+      .then((unsub) => {
+        if (!active) {
+          unsub();
+          return;
+        }
+        unsubscribeAuth = unsub;
+      })
+      .catch((err) => {
+        if (!active) return;
+        console.warn('Error inicializando listener Firebase:', err);
+        setCloudStatus('error');
+        setCloudError(formatCloudAuthError(err));
+      });
+
+    return () => {
+      active = false;
+      unsubscribeAuth?.();
+    };
+  }, [hasCloudConfig, cloudConfigVersion, handleCloudSyncNow]);
+
+  // Listen to browser online / offline events for cloud indicator
+  useEffect(() => {
+    if (typeof window === 'undefined') return () => {};
+    const handleOffline = () => {
+      if (cloudUserRef.current) {
+        setCloudStatus('offline');
+      }
+    };
+    const handleOnline = () => {
+      if (cloudUserRef.current) {
+        void handleCloudSyncNow(cloudUserRef.current);
+      }
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [handleCloudSyncNow]);
 
   // Debounced auto-save function
-  const triggerAutoSave = useCallback((est: Estimate) => {
-    setSaveStatus('saving');
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-    }
-
-    saveTimeoutRef.current = setTimeout(async () => {
-      try {
-        await estimateRepo.save(est);
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem(ACTIVE_ESTIMATE_KEY, est.id);
-        }
-        setSaveStatus('saved');
-      } catch (error) {
-        console.error('Error al autoguardar presupuesto:', error);
-        setSaveStatus('error');
+  const triggerAutoSave = useCallback(
+    (est: Estimate) => {
+      setSaveStatus('saving');
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
       }
-    }, 400);
-  }, []);
+
+      saveTimeoutRef.current = setTimeout(async () => {
+        try {
+          await estimateRepo.save(est);
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(ACTIVE_ESTIMATE_KEY, est.id);
+          }
+          await refreshSavedEstimates();
+          setSaveStatus('saved');
+          scheduleCloudEstimatePush(est);
+        } catch (error) {
+          console.error('Error al autoguardar presupuesto:', error);
+          setSaveStatus('error');
+        }
+      }, 400);
+    },
+    [refreshSavedEstimates, scheduleCloudEstimatePush]
+  );
 
   // Update estimate handler
   const handleUpdateEstimate = useCallback(
@@ -224,6 +459,26 @@ export function AppShell() {
       });
     },
     [triggerAutoSave]
+  );
+
+  // Persist current step on active estimate
+  const handleSelectStep = useCallback(
+    (nextStepNumber: number) => {
+      const clampedStep = Math.max(1, Math.min(5, Math.round(nextStepNumber))) as EstimateStepNumber;
+      setCurrentStep(clampedStep);
+      handleUpdateEstimate((prev) => ({
+        ...prev,
+        lastActiveStep: clampedStep,
+        project: {
+          ...prev.project,
+          updatedAt: new Date().toISOString(),
+        },
+      }));
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [handleUpdateEstimate]
   );
 
   // Save installer profile as default in settings
@@ -241,33 +496,49 @@ export function AppShell() {
   };
 
   // Replace active estimate (e.g. JSON backup import) and persist immediately
-  const handleReplaceEstimate = useCallback(async (imported: Estimate) => {
+  const handleReplaceEstimate = useCallback(
+    async (imported: Estimate) => {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      setSaveStatus('saving');
+      try {
+        await estimateRepo.save(imported);
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(ACTIVE_ESTIMATE_KEY, imported.id);
+        }
+        setEstimate(imported);
+        if (imported.lastActiveStep) {
+          setCurrentStep(imported.lastActiveStep);
+        }
+        await refreshSavedEstimates();
+        setSaveStatus('saved');
+        scheduleCloudEstimatePush(imported);
+      } catch (error) {
+        console.error('Error al importar presupuesto en IndexedDB:', error);
+        setSaveStatus('error');
+        throw error;
+      }
+    },
+    [refreshSavedEstimates, scheduleCloudEstimatePush]
+  );
+
+  const flushActiveEstimateNow = useCallback(async () => {
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = null;
     }
-    setSaveStatus('saving');
-    try {
-      await estimateRepo.save(imported);
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(ACTIVE_ESTIMATE_KEY, imported.id);
-      }
-      setEstimate(imported);
-      setSaveStatus('saved');
-    } catch (error) {
-      console.error('Error al importar presupuesto en IndexedDB:', error);
-      setSaveStatus('error');
-      throw error;
+    const current = estimateRef.current;
+    if (current) {
+      await estimateRepo.save(current);
+      scheduleCloudEstimatePush(current);
     }
-  }, []);
+  }, [scheduleCloudEstimatePush]);
 
-  // Start a new estimate
+  // Start a new estimate (saving the current one first automatically)
   const handleNewEstimate = async () => {
-    const confirmMsg =
-      '¿Deseas iniciar un nuevo presupuesto? El presupuesto actual quedará guardado en tu historial local.';
-    if (typeof window !== 'undefined' && !window.confirm(confirmMsg)) {
-      return;
-    }
+    await flushActiveEstimateNow();
 
     const [settings, defaultAdminCompany] = await Promise.all([
       settingsRepo.getSettings(),
@@ -282,9 +553,91 @@ export function AppShell() {
     }
     setEstimate(newEst);
     setCurrentStep(1);
+    await refreshSavedEstimates();
+    scheduleCloudEstimatePush(newEst);
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
+  };
+
+  // Open an estimate from Mis Presupuestos at its lastActiveStep
+  const handleOpenSavedEstimate = async (selected: Estimate) => {
+    await flushActiveEstimateNow();
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACTIVE_ESTIMATE_KEY, selected.id);
+    }
+    setEstimate(selected);
+    setCurrentStep(selected.lastActiveStep ?? 1);
+    setIsEstimatesModalOpen(false);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleDuplicateSavedEstimate = async (id: string) => {
+    await flushActiveEstimateNow();
+    const duplicated = await estimateRepo.duplicateEstimate(id);
+    await refreshSavedEstimates();
+    if (duplicated) {
+      scheduleCloudEstimatePush(duplicated);
+    }
+  };
+
+  const handleUpdateSavedEstimateStatus = async (
+    id: string,
+    status: EstimateStatus
+  ) => {
+    const updated = await estimateRepo.updateEstimateStatus(id, status);
+    await refreshSavedEstimates();
+    if (updated) {
+      if (estimateRef.current?.id === updated.id) {
+        setEstimate(updated);
+      }
+      scheduleCloudEstimatePush(updated);
+    }
+  };
+
+  const handleDeleteSavedEstimate = async (id: string) => {
+    deletedEstimateIdsRef.current.add(id);
+    await estimateRepo.deleteEstimate(id);
+    if (cloudUserRef.current) {
+      void deleteEstimateFromCloud(cloudUserRef.current.uid, id).catch(() => {});
+    }
+    const remaining = await refreshSavedEstimates();
+    if (estimateRef.current?.id === id) {
+      if (remaining.length > 0) {
+        const next = remaining[0];
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(ACTIVE_ESTIMATE_KEY, next.id);
+        }
+        setEstimate(next);
+        setCurrentStep(next.lastActiveStep ?? 1);
+      } else {
+        await handleNewEstimate();
+      }
+    }
+  };
+
+  const handleCloudSignIn = async () => {
+    setCloudError(null);
+    setCloudStatus('syncing');
+    try {
+      const user = await signInWithGoogleCloud();
+      setCloudUser(user);
+      await handleCloudSyncNow(user);
+    } catch (err) {
+      const friendly = formatCloudAuthError(err);
+      setCloudError(friendly);
+      setCloudStatus('error');
+      throw new Error(friendly);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    await signOutCloud();
+    setCloudUser(null);
+    setCloudStatus(getStoredFirebaseConfig() ? 'signed_out' : 'unconfigured');
+    setIsCloudMenuOpen(false);
   };
 
   if (isLoading || !estimate) {
@@ -302,66 +655,202 @@ export function AppShell() {
     <div className="min-h-screen bg-background text-foreground flex flex-col">
       {/* CABECERA CORPORATIVA */}
       <header className="sticky top-0 z-30 bg-card/95 backdrop-blur-xs border-b border-border shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
           {/* Logo y Marca */}
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-primary text-primary-foreground flex items-center justify-center font-bold text-lg shadow-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-primary text-primary-foreground flex items-center justify-center font-bold text-lg shadow-xs shrink-0">
               <Wrench className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-extrabold tracking-tight text-base sm:text-lg">RIBAX</span>
-                <span className="text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary font-semibold border border-primary/20">
-                  Presupuestos V1
+                <span className="text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary font-semibold border border-primary/20 whitespace-nowrap">
+                  Presupuestos V2
                 </span>
               </div>
-              <p className="text-[11px] text-muted-foreground hidden sm:block">
+              <p className="text-[11px] text-muted-foreground hidden lg:block truncate">
                 Electricidad • Fontanería • Climatización RITE / REBT / CTE
               </p>
             </div>
           </div>
 
           {/* Indicador de Guardado y Acciones */}
-          <div className="flex items-center gap-2 sm:gap-4">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {/* Estado de Guardado en IndexedDB */}
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground mr-1">
               {saveStatus === 'saving' && (
                 <>
                   <Clock className="w-3.5 h-3.5 animate-spin text-amber-500" />
-                  <span className="hidden md:inline text-amber-600 dark:text-amber-400 font-medium">Guardando...</span>
+                  <span className="hidden xl:inline text-amber-600 dark:text-amber-400 font-medium">Guardando...</span>
                 </>
               )}
               {saveStatus === 'saved' && (
                 <>
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                  <span className="hidden md:inline text-emerald-600 dark:text-emerald-400 font-medium">Guardado</span>
+                  <span className="hidden xl:inline text-emerald-600 dark:text-emerald-400 font-medium">Guardado</span>
                 </>
               )}
               {saveStatus === 'error' && (
                 <>
                   <AlertCircle className="w-3.5 h-3.5 text-destructive" />
-                  <span className="hidden md:inline text-destructive font-medium">Error al guardar</span>
+                  <span className="hidden xl:inline text-destructive font-medium">Error</span>
                 </>
               )}
             </div>
+
+            {/* Botón Mis Presupuestos */}
+            <button
+              type="button"
+              onClick={() => {
+                void refreshSavedEstimates();
+                setIsEstimatesModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
+              title="Abrir gestor multi-obra Mis Presupuestos"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-primary" />
+              <span className="hidden sm:inline">Mis Presupuestos</span>
+              <span className="px-1.5 py-0.2 rounded-full bg-primary/15 text-primary font-mono text-[10px] font-bold">
+                {savedEstimates.length}
+              </span>
+            </button>
 
             {/* Botón Nuevo Presupuesto */}
             <button
               type="button"
               onClick={handleNewEstimate}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
-              title="Iniciar un nuevo presupuesto"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
+              title="Guardar expediente actual e iniciar un nuevo presupuesto"
             >
               <Plus className="w-3.5 h-3.5 text-primary" />
-              <span className="hidden sm:inline">Nuevo</span>
+              <span className="hidden md:inline">Nuevo</span>
             </button>
+
+            {/* Control Sincronización Nube (PC <-> Tablet) */}
+            <div className="relative">
+              {!hasCloudConfig ? (
+                <button
+                  type="button"
+                  onClick={() => openAdminAtTab('ai_security')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-muted-foreground hover:text-foreground text-xs font-semibold transition-colors shadow-xs"
+                  title="Configurar sincronización en la nube Firebase (PC y Tablet)"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Nube</span>
+                </button>
+              ) : !cloudUser ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCloudSignIn().catch(() => {})}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-800 dark:text-sky-200 text-xs font-bold transition-colors shadow-xs"
+                  title={cloudError || 'Conectar cuenta Google para sincronizar ordenador y tablet'}
+                >
+                  <Cloud className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                  <span className="hidden sm:inline">Conectar Nube (Google)</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsCloudMenuOpen((v) => !v)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors shadow-xs',
+                    cloudStatus === 'synced'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : cloudStatus === 'syncing'
+                        ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                        : cloudStatus === 'offline'
+                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : 'border-destructive/30 bg-destructive/10 text-destructive'
+                  )}
+                  title={cloudUser.email || 'Sincronización Nube'}
+                >
+                  {cloudUser.photoURL ? (
+                    <img
+                      src={cloudUser.photoURL}
+                      alt={cloudUser.displayName || 'Google'}
+                      className="w-4 h-4 rounded-full object-cover"
+                    />
+                  ) : cloudStatus === 'offline' ? (
+                    <CloudOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Cloud className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden lg:inline">
+                    {cloudStatus === 'synced'
+                      ? 'Nube sincronizada ✓'
+                      : cloudStatus === 'syncing'
+                        ? 'Sincronizando...'
+                        : cloudStatus === 'offline'
+                          ? 'Sin conexión · Local'
+                          : 'Error Nube'}
+                  </span>
+                </button>
+              )}
+
+              {isCloudMenuOpen && cloudUser && (
+                <div className="absolute right-0 mt-2 w-72 rounded-xl border border-border bg-card shadow-xl p-3 space-y-2.5 z-40">
+                  <div className="space-y-0.5 pb-2 border-b border-border">
+                    <p className="text-xs font-bold text-foreground truncate">
+                      {cloudUser.displayName || 'Cuenta Google'}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground truncate">
+                      {cloudUser.email}
+                    </p>
+                    {cloudLastSyncedAt && (
+                      <p className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                        Última sinc.:{' '}
+                        {new Date(cloudLastSyncedAt).toLocaleTimeString('es-ES', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </p>
+                    )}
+                    {cloudError && (
+                      <p className="text-[11px] text-destructive pt-1">{cloudError}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCloudSyncNow(cloudUser)}
+                      className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90"
+                    >
+                      <RefreshCw
+                        className={cn(
+                          'w-3.5 h-3.5',
+                          cloudStatus === 'syncing' && 'animate-spin'
+                        )}
+                      />
+                      <span>Sincronizar ahora</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openAdminAtTab('ai_security')}
+                      className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>Configurar Nube / Reglas</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCloudSignOut()}
+                      className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Cerrar sesión</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Botón Admin Panel con PIN */}
             <button
               type="button"
               onClick={() => openAdminAtTab('companies')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
-              title="Panel de Administración: Empresas, Catálogo, IA y Condiciones Legales"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
+              title="Panel de Administración: Empresas, Catálogo, IA, Nube y Condiciones Legales"
             >
               {isAdminUnlocked ? (
                 <>
@@ -383,7 +872,7 @@ export function AppShell() {
       </header>
 
       {/* STEPPER DE 5 PASOS */}
-      <Stepper currentStep={currentStep} onSelectStep={setCurrentStep} />
+      <Stepper currentStep={currentStep} onSelectStep={handleSelectStep} />
 
       {/* CONTENIDO PRINCIPAL SEGÚN EL PASO */}
       <main className="flex-1">
@@ -392,12 +881,7 @@ export function AppShell() {
             estimate={estimate}
             onUpdateEstimate={handleUpdateEstimate}
             onSaveInstallerAsDefault={handleSaveInstallerAsDefault}
-            onNextStep={() => {
-              setCurrentStep(2);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
+            onNextStep={() => handleSelectStep(2)}
             isAdminUnlocked={isAdminUnlocked}
             isInstallerLocked={isInstallerLocked}
             installerCompanies={installerCompanies}
@@ -410,18 +894,8 @@ export function AppShell() {
           <Step2ScopeWorksheet
             estimate={estimate}
             onUpdateEstimate={handleUpdateEstimate}
-            onNextStep={() => {
-              setCurrentStep(3);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
-            onPrevStep={() => {
-              setCurrentStep(1);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
+            onNextStep={() => handleSelectStep(3)}
+            onPrevStep={() => handleSelectStep(1)}
             adminSettingsRefreshKey={adminSettingsVersion}
           />
         )}
@@ -430,18 +904,8 @@ export function AppShell() {
           <Step3MarginsAndTax
             estimate={estimate}
             onUpdateEstimate={handleUpdateEstimate}
-            onPrevStep={() => {
-              setCurrentStep(2);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
-            onNextStep={() => {
-              setCurrentStep(4);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
+            onPrevStep={() => handleSelectStep(2)}
+            onNextStep={() => handleSelectStep(4)}
           />
         )}
 
@@ -449,24 +913,9 @@ export function AppShell() {
           <Step4TechnicalAudit
             estimate={estimate}
             onUpdateEstimate={handleUpdateEstimate}
-            onNavigateToStep={(stepId) => {
-              setCurrentStep(stepId);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
-            onPrevStep={() => {
-              setCurrentStep(3);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
-            onNextStep={() => {
-              setCurrentStep(5);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
+            onNavigateToStep={(stepId) => handleSelectStep(stepId)}
+            onPrevStep={() => handleSelectStep(3)}
+            onNextStep={() => handleSelectStep(5)}
             onOpenAdminAi={() => openAdminAtTab('ai_security')}
             adminSettingsRefreshKey={adminSettingsVersion}
           />
@@ -476,18 +925,8 @@ export function AppShell() {
           <Step5PdfExport
             estimate={estimate}
             onReplaceEstimate={handleReplaceEstimate}
-            onNavigateToStep={(stepId) => {
-              setCurrentStep(stepId);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
-            onPrevStep={() => {
-              setCurrentStep(4);
-              if (typeof window !== 'undefined') {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }
-            }}
+            onNavigateToStep={(stepId) => handleSelectStep(stepId)}
+            onPrevStep={() => handleSelectStep(4)}
             adminSettingsRefreshKey={adminSettingsVersion}
           />
         )}
@@ -500,6 +939,29 @@ export function AppShell() {
           <span>Presupuesto activo: <code className="font-mono text-foreground font-semibold">{estimate.project.referenceNumber}</code></span>
         </div>
       </footer>
+
+      {/* MODAL GESTOR MULTI-OBRA MIS PRESUPUESTOS */}
+      <EstimatesManagerModal
+        isOpen={isEstimatesModalOpen}
+        onClose={() => setIsEstimatesModalOpen(false)}
+        estimates={savedEstimates}
+        activeEstimateId={estimate.id}
+        onSelectEstimate={(est) => {
+          void handleOpenSavedEstimate(est);
+        }}
+        onCreateNew={() => {
+          void handleNewEstimate();
+        }}
+        onDuplicateEstimate={(id) => {
+          void handleDuplicateSavedEstimate(id);
+        }}
+        onDeleteEstimate={(id) => {
+          void handleDeleteSavedEstimate(id);
+        }}
+        onChangeStatus={(id, status) => {
+          void handleUpdateSavedEstimateStatus(id, status);
+        }}
+      />
 
       {/* MODAL DE ADMINISTRACIÓN CENTRALIZADO */}
       <AdminModal
@@ -561,6 +1023,32 @@ export function AppShell() {
         }}
         onAiConfigUpdated={() => {
           setAdminSettingsVersion((v) => v + 1);
+        }}
+        onAdminSettingsSaved={(updatedSettings) => {
+          const user = cloudUserRef.current;
+          if (user && getStoredFirebaseConfig()) {
+            void pushAdminSettingsToCloud(user.uid, updatedSettings).catch(() => {});
+          }
+        }}
+        cloudUser={cloudUser}
+        cloudStatus={cloudStatus}
+        onCloudConfigChanged={() => {
+          const nextCfg = getStoredFirebaseConfig();
+          setHasCloudConfig(Boolean(nextCfg));
+          if (!nextCfg) {
+            setCloudUser(null);
+            setCloudStatus('unconfigured');
+          } else {
+            setCloudStatus((prev) =>
+              prev === 'unconfigured' ? 'signed_out' : prev
+            );
+          }
+          setCloudConfigVersion((v) => v + 1);
+        }}
+        onCloudSignIn={handleCloudSignIn}
+        onCloudSignOut={handleCloudSignOut}
+        onCloudSyncNow={async () => {
+          await handleCloudSyncNow(cloudUserRef.current);
         }}
       />
     </div>

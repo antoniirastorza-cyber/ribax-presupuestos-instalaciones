@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Estimate, InstallerAgent, LegalTerms } from '../../types/domain';
+import type { CloudSyncStatus, CloudUserProfile } from '../../lib/cloud/firebase-sync';
 import type { RoomPreset } from '../../lib/configurator/room-generator';
 import {
   DEFAULT_LEGAL_TERMS,
@@ -54,6 +55,13 @@ interface AdminModalProps {
     updatedSettings: AdminSettings
   ) => CatalogApplySummary | void;
   onAiConfigUpdated?: () => void;
+  onAdminSettingsSaved?: (updatedSettings: AdminSettings) => void;
+  cloudUser?: CloudUserProfile | null;
+  cloudStatus?: CloudSyncStatus;
+  onCloudConfigChanged?: () => void;
+  onCloudSignIn?: () => Promise<void> | void;
+  onCloudSignOut?: () => Promise<void> | void;
+  onCloudSyncNow?: () => Promise<void> | void;
 }
 
 const adminService = new LocalAdminSettingsService();
@@ -71,6 +79,13 @@ export function AdminModal({
   onCompaniesUpdated,
   onApplyCatalogToEstimate,
   onAiConfigUpdated,
+  onAdminSettingsSaved,
+  cloudUser,
+  cloudStatus,
+  onCloudConfigChanged,
+  onCloudSignIn,
+  onCloudSignOut,
+  onCloudSyncNow,
 }: AdminModalProps) {
   const [tabOverride, setTabOverride] = useState<AdminTabId | null>(null);
   const activeTab = tabOverride ?? initialTab;
@@ -176,6 +191,7 @@ export function AdminModal({
       updated.installerCompanies ?? [],
       updated.defaultInstallerCompanyId ?? null
     );
+    onAdminSettingsSaved?.(updated);
     showToast(message);
   };
 
@@ -186,8 +202,10 @@ export function AdminModal({
       legalTermsTemplate: legalTerms,
     };
     await adminService.saveAdminSettings(updated);
-    setSettings(updated);
+    const saved = await adminService.getAdminSettings();
+    setSettings(saved);
     onUpdateEstimateTerms?.(legalTerms);
+    onAdminSettingsSaved?.(saved);
     showToast('Condiciones legales y garantías guardadas con éxito.');
   };
 
@@ -198,8 +216,10 @@ export function AdminModal({
       lockInstallerCompanyData: locked,
     };
     await adminService.saveAdminSettings(updated);
-    setSettings(updated);
+    const saved = await adminService.getAdminSettings();
+    setSettings(saved);
     onLockInstallerChange?.(locked);
+    onAdminSettingsSaved?.(saved);
     showToast(
       locked
         ? 'Bloqueo activado: la empresa instaladora solo se cambia en modo Admin.'
@@ -399,7 +419,7 @@ export function AdminModal({
                   },
                   {
                     id: 'ai_security' as AdminTabId,
-                    label: 'IA y Seguridad',
+                    label: 'IA, Nube y Seguridad',
                     icon: ShieldCheck,
                   },
                   {
@@ -777,6 +797,12 @@ export function AdminModal({
                     onLock();
                     handleCloseModal();
                   }}
+                  cloudUser={cloudUser}
+                  cloudStatus={cloudStatus}
+                  onCloudConfigChanged={onCloudConfigChanged}
+                  onCloudSignIn={onCloudSignIn}
+                  onCloudSignOut={onCloudSignOut}
+                  onCloudSyncNow={onCloudSyncNow}
                 />
               )}
 

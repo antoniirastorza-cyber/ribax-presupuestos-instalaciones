@@ -73,6 +73,7 @@ export interface AdminSettings {
   supplierPriceMatrix?: SupplierPriceMatrix;
   activeSupplierSelections?: ActiveSupplierSelections;
   baseMarketOverrides?: BaseMarketOverridesMap;
+  updatedAt?: string;
 }
 
 export const DEFAULT_LEGAL_TERMS: LegalTerms = {
@@ -232,8 +233,18 @@ export class LocalAdminSettingsService {
     }
   }
 
-  async saveAdminSettings(settings: AdminSettings): Promise<void> {
-    setStorageItem(ADMIN_STORAGE_KEY, JSON.stringify(settings));
+  async saveAdminSettings(
+    settings: AdminSettings,
+    options?: { preserveUpdatedAt?: boolean }
+  ): Promise<void> {
+    const nextSettings: AdminSettings = {
+      ...settings,
+      updatedAt:
+        options?.preserveUpdatedAt && settings.updatedAt
+          ? settings.updatedAt
+          : new Date().toISOString(),
+    };
+    setStorageItem(ADMIN_STORAGE_KEY, JSON.stringify(nextSettings));
   }
 
   async getAllPresets(): Promise<RoomPreset[]> {
