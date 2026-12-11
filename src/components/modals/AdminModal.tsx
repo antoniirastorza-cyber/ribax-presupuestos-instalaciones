@@ -12,11 +12,23 @@ import {
   Sliders,
   Trash2,
   Unlock,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
-import type { Estimate, InstallerAgent, LegalTerms } from '../../types/domain';
-import type { CloudSyncStatus, CloudUserProfile } from '../../lib/cloud/firebase-sync';
+import type {
+  Estimate,
+  InstallerAgent,
+  LegalTerms,
+  UserProfileRecord,
+} from '../../types/domain';
+import {
+  getUserRoleLabel,
+  getVisibleAdminTabs,
+  hasAnyAdminEditPermission,
+  type CloudSyncStatus,
+  type CloudUserProfile,
+} from '../../lib/cloud/firebase-sync';
 import type { RoomPreset } from '../../lib/configurator/room-generator';
 import {
   DEFAULT_LEGAL_TERMS,
@@ -28,12 +40,14 @@ import { AdminCompaniesTab } from './admin/AdminCompaniesTab';
 import { AdminCatalogTab, type CatalogApplySummary } from './admin/AdminCatalogTab';
 import { AdminAiSystemTab } from './admin/AdminAiSystemTab';
 import { AdminGlossaryTab } from './admin/AdminGlossaryTab';
+import { AdminUsersTab } from './admin/AdminUsersTab';
 
 export type AdminTabId =
   | 'companies'
   | 'rates'
   | 'terms'
   | 'presets'
+  | 'users'
   | 'ai_security'
   | 'glossary';
 
@@ -57,6 +71,7 @@ interface AdminModalProps {
   onAiConfigUpdated?: () => void;
   onAdminSettingsSaved?: (updatedSettings: AdminSettings) => void;
   cloudUser?: CloudUserProfile | null;
+  cloudProfile?: UserProfileRecord | null;
   cloudStatus?: CloudSyncStatus;
   onCloudConfigChanged?: () => void;
   onCloudSignIn?: () => Promise<void> | void;
@@ -81,6 +96,7 @@ export function AdminModal({
   onAiConfigUpdated,
   onAdminSettingsSaved,
   cloudUser,
+  cloudProfile = null,
   cloudStatus,
   onCloudConfigChanged,
   onCloudSignIn,
@@ -88,7 +104,16 @@ export function AdminModal({
   onCloudSyncNow,
 }: AdminModalProps) {
   const [tabOverride, setTabOverride] = useState<AdminTabId | null>(null);
-  const activeTab = tabOverride ?? initialTab;
+  const visibleTabIds = getVisibleAdminTabs(cloudProfile ?? null);
+  const requestedTab = tabOverride ?? initialTab;
+  const activeTab: AdminTabId = visibleTabIds.includes(requestedTab)
+    ? requestedTab
+    : visibleTabIds[0];
+  const isEffectivelyUnlocked = Boolean(cloudProfile) || isAdminUnlocked;
+  const isSuspendedCloudUser = Boolean(cloudProfile && !cloudProfile.active);
+  const isReadOnlyUser = Boolean(
+    cloudProfile && cloudProfile.active && !hasAnyAdminEditPermission(cloudProfile)
+  );
 
   // PIN states
   const [hasPinConfigured, setHasPinConfigured] = useState(false);
@@ -256,8 +281,13 @@ export function AdminModal({
     };
 
     await adminService.saveCustomPreset(newPreset);
-    const updated = await adminService.getAllPresets();
-    setPresetsList(updated);
+    const [updatedPresets, updatedSettings] = await Promise.all([
+      adminService.getAllPresets(),
+      adminService.getAdminSettings(),
+    ]);
+    setPresetsList(updatedPresets);
+    setSettings(updatedSettings);
+    onAdminSettingsSaved?.(updatedSettings);
     setShowNewPresetForm(false);
     setNewPresetName('');
     showToast(`Preset "${newPreset.name}" añadido con éxito.`);
@@ -265,8 +295,13 @@ export function AdminModal({
 
   const handleDeletePreset = async (presetId: string) => {
     await adminService.deleteCustomPreset(presetId);
-    const updated = await adminService.getAllPresets();
-    setPresetsList(updated);
+    const [updatedPresets, updatedSettings] = await Promise.all([
+      adminService.getAllPresets(),
+      adminService.getAdminSettings(),
+    ]);
+    setPresetsList(updatedPresets);
+    setSettings(updatedSettings);
+    onAdminSettingsSaved?.(updatedSettings);
   };
 
   if (!isOpen) return null;
@@ -286,7 +321,7 @@ export function AdminModal({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
-                {isAdminUnlocked ? (
+                {isEffectivelyUnlocked ? (
                   <Unlock className="w-4 h-4 text-emerald-500" />
                 ) : (
                   <Lock className="w-4 h-4" />
@@ -297,12 +332,18 @@ export function AdminModal({
               </h2>
               <span
                 className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border ${
-                  isAdminUnlocked
-                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                    : 'bg-muted text-muted-foreground border-border'
+                  isSuspendedCloudUser
+                    ? 'bg-destructive/10 text-destructive border-destructive/30'
+                    : isEffectivelyUnlocked
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                      : 'bg-muted text-muted-foreground border-border'
                 }`}
               >
-                {isAdminUnlocked ? 'Modo Desbloqueado' : 'Protegido con PIN'}
+                {cloudProfile
+                  ? `${getUserRoleLabel(cloudProfile.role)}${!cloudProfile.active ? ' (Suspendido)' : ''}`
+                  : isAdminUnlocked
+                    ? 'Modo Desbloqueado'
+                    : 'Protegido con PIN'}
               </span>
             </div>
             <p className="text-xs text-muted-foreground mt-1">
@@ -319,8 +360,8 @@ export function AdminModal({
           </button>
         </div>
 
-        {/* PANTALLA 1: SOLICITAR PIN */}
-        {!isAdminUnlocked ? (
+        {/* PANTALLA 1: SOLICITAR PIN (solo en modo local sin sesión RBAC) */}
+        {!isEffectivelyUnlocked ? (
           <div className="p-8 max-w-md mx-auto w-full space-y-6 text-center">
             <div className="w-14 h-14 rounded-2xl bg-primary/10 text-primary flex items-center justify-center mx-auto">
               <ShieldCheck className="w-7 h-7" />
@@ -393,7 +434,31 @@ export function AdminModal({
               </div>
             )}
 
-            {/* Barra de pestañas */}
+            {isSuspendedCloudUser && (
+              <div className="mx-5 mt-4 p-3 rounded-xl bg-destructive/10 border border-destructive/30 text-destructive text-xs flex items-center gap-2 shrink-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>
+                  Tu cuenta está suspendida por un Superadministrador. Solo puedes consultar la guía técnica y tus datos locales.
+                </span>
+              </div>
+            )}
+
+            {isReadOnlyUser && settings && (
+              <div className="mx-5 mt-4 p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-xs space-y-1 shrink-0">
+                <div className="font-bold text-foreground">
+                  Perfil Usuario Estándar — Tarifas y Empresa Compartida en Solo Lectura
+                </div>
+                <p className="text-muted-foreground">
+                  Las tarifas oficiales de mano de obra, catálogo, empresas instaladoras y claves se gestionan por los administradores. Empresa activa:{' '}
+                  <strong className="text-foreground">
+                    {settings.installerCompanies?.[0]?.companyName || 'Pendiente de configurar'}
+                  </strong>
+                  .
+                </p>
+              </div>
+            )}
+
+            {/* Barra de pestañas filtrada por RBAC */}
             <div className="px-5 pt-3 border-b border-border flex items-center gap-1.5 overflow-x-auto shrink-0">
               {(
                 [
@@ -418,6 +483,11 @@ export function AdminModal({
                     icon: Sliders,
                   },
                   {
+                    id: 'users' as AdminTabId,
+                    label: 'Usuarios y Permisos',
+                    icon: Users,
+                  },
+                  {
                     id: 'ai_security' as AdminTabId,
                     label: 'IA, Nube y Seguridad',
                     icon: ShieldCheck,
@@ -428,7 +498,9 @@ export function AdminModal({
                     icon: BookOpen,
                   },
                 ] as const
-              ).map((tab) => {
+              )
+                .filter((tab) => visibleTabIds.includes(tab.id))
+                .map((tab) => {
                 const Icon = tab.icon;
                 const active = activeTab === tab.id;
                 return (
@@ -786,7 +858,18 @@ export function AdminModal({
                 </div>
               )}
 
-              {activeTab === 'ai_security' && settings && (
+              {activeTab === 'users' &&
+                visibleTabIds.includes('users') &&
+                cloudProfile && (
+                  <AdminUsersTab
+                    currentProfile={cloudProfile}
+                    onNotify={showToast}
+                  />
+                )}
+
+              {activeTab === 'ai_security' &&
+                visibleTabIds.includes('ai_security') &&
+                settings && (
                 <AdminAiSystemTab
                   settings={settings}
                   adminService={adminService}

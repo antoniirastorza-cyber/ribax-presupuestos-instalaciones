@@ -23,6 +23,41 @@ export type EstimateStatus =
   | 'in_progress'
   | 'completed';
 
+export type UserRole = 'superadmin' | 'admin' | 'user';
+
+export interface UserPermissions {
+  canViewAllEstimates: boolean;
+  canEditAllEstimates: boolean;
+  canAccessAdminCatalog: boolean;
+  canAccessAdminCompanies: boolean;
+  canAccessCloudAndAi: boolean;
+  canManageUsers: boolean;
+}
+
+export interface UserProfileRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string | null;
+  role: UserRole;
+  permissions: UserPermissions;
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string;
+  updatedAt: string;
+}
+
+export interface PendingUserInvite {
+  email: string;
+  displayName?: string;
+  role: UserRole;
+  permissions: UserPermissions;
+  active: boolean;
+  invitedByEmail?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RoomDimensions {
   areaM2?: number;
   heightM?: number;
@@ -320,6 +355,9 @@ export interface Estimate {
   version: number;
   status: EstimateStatus;
   lastActiveStep?: EstimateStepNumber;
+  ownerUid?: string;
+  ownerEmail?: string;
+  ownerName?: string;
   project: ProjectInfo;
   client: ClientAgent;
   installer: InstallerAgent;

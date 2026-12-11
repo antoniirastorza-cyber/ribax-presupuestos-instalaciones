@@ -1,6 +1,25 @@
 import type { FirebaseApp } from 'firebase/app';
-import type { Estimate } from '../../types/domain';
+import type {
+  Estimate,
+  PendingUserInvite,
+  UserPermissions,
+  UserProfileRecord,
+  UserRole,
+} from '../../types/domain';
 import type { AdminSettings } from '../../services/storage/admin-settings';
+import {
+  assignEstimateOwnership,
+  canEditEstimate,
+  canEditSharedAdminConfig,
+  canViewAllEstimates,
+  filterEstimatesForUser,
+  isRootSuperAdminEmail,
+  normalizeEmail,
+  normalizeUserPermissions,
+  resolveEffectiveUserProfile,
+} from './rbac';
+
+export * from './rbac';
 
 export interface FirebaseWebConfig {
   apiKey: string;
@@ -31,34 +50,188 @@ export const FIREBASE_CONFIG_STORAGE_KEY = 'ribax_firebase_web_config_v1';
 const CLOUD_APP_NAME = 'ribax-cloud';
 const FIRESTORE_SAFE_BYTES = 900_000;
 
+export const DEFAULT_FIREBASE_WEB_CONFIG: FirebaseWebConfig = {
+  apiKey: 'AIzaSyCpWiiPOg89ZyZ4pq85tYHCvwn3to_1RtY',
+  authDomain: 'ribax-web.firebaseapp.com',
+  projectId: 'ribax-web',
+  storageBucket: 'ribax-web.firebasestorage.app',
+  messagingSenderId: '141291611758',
+  appId: '1:141291611758:web:b17addfcaebf43052b687f',
+};
+
 export const FIRESTORE_SECURITY_RULES_SNIPPET = `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userEmail() {
+      return isSignedIn() && request.auth.token.email != null
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isRootSuperAdmin() {
+      return isSignedIn() && (
+        userEmail() == 'mery25wery@gmail.com' ||
+        userEmail() == 'antoni.irastorza@gmail.com'
+      );
+    }
+
+    function myProfileExists() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isRootSuperAdmin() || (myProfileExists() && myProfile().active == true);
+    }
+
+    function isSuperAdmin() {
+      return isRootSuperAdmin() || (isActiveUser() && myProfile().role == 'superadmin');
+    }
+
+    function canManageUsers() {
+      return isSuperAdmin() || (
+        isActiveUser() && myProfile().permissions.canManageUsers == true
+      );
+    }
+
+    function canViewAllEstimates() {
+      return isSuperAdmin() || (
+        isActiveUser() && (
+          myProfile().permissions.canViewAllEstimates == true ||
+          myProfile().permissions.canEditAllEstimates == true
+        )
+      );
+    }
+
+    function canEditAllEstimates() {
+      return isSuperAdmin() || (
+        isActiveUser() && myProfile().permissions.canEditAllEstimates == true
+      );
+    }
+
+    function canEditSharedAdmin() {
+      return isSuperAdmin() || (
+        isActiveUser() && (
+          myProfile().role == 'admin' ||
+          myProfile().permissions.canAccessAdminCatalog == true ||
+          myProfile().permissions.canAccessAdminCompanies == true
+        )
+      );
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || canManageUsers());
+      allow create: if isSignedIn() && request.auth.uid == userId && (
+        (isRootSuperAdmin() && request.resource.data.role == 'superadmin' && request.resource.data.active == true) ||
+        (request.resource.data.role == 'user' && request.resource.data.active == true) ||
+        (
+          userEmail() != '' &&
+          exists(/databases/$(database)/documents/pending_invites/$(userEmail())) &&
+          request.resource.data.role == get(/databases/$(database)/documents/pending_invites/$(userEmail())).data.role &&
+          request.resource.data.permissions == get(/databases/$(database)/documents/pending_invites/$(userEmail())).data.permissions &&
+          request.resource.data.active == get(/databases/$(database)/documents/pending_invites/$(userEmail())).data.active
+        )
+      );
+      allow update: if isSignedIn() && (
+        (
+          isRootSuperAdmin() &&
+          request.auth.uid == userId &&
+          request.resource.data.role == 'superadmin' &&
+          request.resource.data.active == true
+        ) ||
+        (
+          canManageUsers() &&
+          !(
+            resource.data.email in ['mery25wery@gmail.com', 'antoni.irastorza@gmail.com'] &&
+            (request.resource.data.role != 'superadmin' || request.resource.data.active != true)
+          )
+        ) ||
+        (
+          request.auth.uid == userId &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.permissions == resource.data.permissions &&
+          request.resource.data.active == resource.data.active
+        )
+      );
+      allow delete: if false;
+
+      // Compatibilidad con rutas heredadas por UID
+      match /{document=**} {
+        allow read, write: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+
+    match /pending_invites/{emailLower} {
+      allow read: if isSignedIn() && (userEmail() == emailLower || canManageUsers());
+      allow write: if canManageUsers() &&
+        !(emailLower in ['mery25wery@gmail.com', 'antoni.irastorza@gmail.com']);
+      allow delete: if canManageUsers() || (isSignedIn() && userEmail() == emailLower);
+    }
+
+    match /estimates/{estimateId} {
+      allow read: if isActiveUser() && (
+        canViewAllEstimates() ||
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isActiveUser() && (
+        request.resource.data.ownerUid == request.auth.uid ||
+        canEditAllEstimates()
+      );
+      allow update: if isActiveUser() && (
+        (
+          resource.data.ownerUid == request.auth.uid &&
+          request.resource.data.ownerUid == resource.data.ownerUid
+        ) ||
+        canEditAllEstimates()
+      );
+      allow delete: if isActiveUser() && (
+        resource.data.ownerUid == request.auth.uid ||
+        canEditAllEstimates()
+      );
+    }
+
+    match /shared_config/{docId} {
+      allow read: if isSignedIn() && isActiveUser();
+      allow write: if canEditSharedAdmin();
     }
   }
 }`;
 
+const memoryConfigStorage = new Map<string, string>();
+
 function getSafeStorageItem(key: string): string | null {
-  if (typeof localStorage === 'undefined') return null;
+  if (typeof localStorage === 'undefined') {
+    return memoryConfigStorage.get(key) ?? null;
+  }
   try {
     return localStorage.getItem(key);
   } catch {
-    return null;
+    return memoryConfigStorage.get(key) ?? null;
   }
 }
 
 function setSafeStorageItem(key: string, val: string): void {
-  if (typeof localStorage === 'undefined') return;
+  if (typeof localStorage === 'undefined') {
+    memoryConfigStorage.set(key, val);
+    return;
+  }
   try {
     localStorage.setItem(key, val);
   } catch {
-    // ignore quota/private-mode storage errors
+    memoryConfigStorage.set(key, val);
   }
 }
 
 function removeSafeStorageItem(key: string): void {
+  memoryConfigStorage.delete(key);
   if (typeof localStorage === 'undefined') return;
   try {
     localStorage.removeItem(key);
@@ -135,13 +308,24 @@ export function parseFirebaseConfigInput(raw: string): FirebaseWebConfig {
   };
 }
 
-export function getStoredFirebaseConfig(): FirebaseWebConfig | null {
+export function hasCustomFirebaseConfigOverride(): boolean {
+  const storedRaw = getSafeStorageItem(FIREBASE_CONFIG_STORAGE_KEY);
+  if (!storedRaw) return false;
+  try {
+    parseFirebaseConfigInput(storedRaw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getStoredFirebaseConfig(): FirebaseWebConfig {
   const storedRaw = getSafeStorageItem(FIREBASE_CONFIG_STORAGE_KEY);
   if (storedRaw) {
     try {
       return parseFirebaseConfigInput(storedRaw);
     } catch {
-      // fall through to env check
+      // fall through to env / default
     }
   }
 
@@ -163,7 +347,7 @@ export function getStoredFirebaseConfig(): FirebaseWebConfig | null {
     };
   }
 
-  return null;
+  return { ...DEFAULT_FIREBASE_WEB_CONFIG };
 }
 
 export function saveFirebaseConfig(config: FirebaseWebConfig): void {
@@ -202,6 +386,27 @@ export function sanitizeForFirestore<T>(value: T): T {
     return result as T;
   }
   return value;
+}
+
+/**
+ * Keeps only shared operational Admin configuration (companies, catalog, dual labor rates,
+ * base market discounts, legal terms, presets) and never exposes private keys or local PINs.
+ */
+export function sanitizeSharedAdminSettings(settings: AdminSettings): AdminSettings {
+  return sanitizeForFirestore({
+    lockInstallerCompanyData: Boolean(settings.lockInstallerCompanyData),
+    legalTermsTemplate: settings.legalTermsTemplate,
+    customPresets: settings.customPresets ?? [],
+    laborRates: settings.laborRates ?? [],
+    materialOverrides: settings.materialOverrides ?? [],
+    installerCompanies: settings.installerCompanies ?? [],
+    defaultInstallerCompanyId: settings.defaultInstallerCompanyId ?? null,
+    suppliers: settings.suppliers ?? [],
+    supplierPriceMatrix: settings.supplierPriceMatrix ?? {},
+    activeSupplierSelections: settings.activeSupplierSelections ?? {},
+    baseMarketOverrides: settings.baseMarketOverrides ?? {},
+    updatedAt: settings.updatedAt ?? new Date().toISOString(),
+  });
 }
 
 function getUtf8ByteLength(str: string): number {
@@ -412,7 +617,7 @@ export function formatCloudAuthError(error: unknown): string {
     return `Dominio no autorizado (${host}). Añádelo en Firebase Console → Authentication → Settings → Authorized domains.`;
   }
   if (code.includes('permission-denied')) {
-    return 'Permiso denegado en Firestore. Revisa y publica las Reglas de Seguridad de RIBAX en Firebase Console.';
+    return 'Permiso denegado en Firestore. Revisa las Reglas de Seguridad de RIBAX o tu rol asignado.';
   }
   if (code.includes('unavailable') || msg.toLowerCase().includes('offline')) {
     return 'Sin conexión con Firebase. Tus cambios siguen guardados en local.';
@@ -476,16 +681,296 @@ export async function signOutCloud(): Promise<void> {
   await signOut(getAuth(app));
 }
 
+// ── RBAC USERS & PENDING INVITES IN FIRESTORE ───────────────────────────────
+
+export async function ensureUserProfileInCloud(
+  authUser: CloudUserProfile
+): Promise<UserProfileRecord> {
+  const app = await ensureFirebaseInitialized();
+  if (!app) {
+    return resolveEffectiveUserProfile({
+      uid: authUser.uid,
+      email: authUser.email,
+      displayName: authUser.displayName,
+      photoURL: authUser.photoURL,
+    });
+  }
+
+  const { getFirestore, doc, getDoc, setDoc, deleteDoc } = await import(
+    'firebase/firestore'
+  );
+  const db = getFirestore(app);
+  const userRef = doc(db, 'users', authUser.uid);
+  const userSnap = await getDoc(userRef);
+
+  const existing = userSnap.exists()
+    ? (userSnap.data() as Partial<UserProfileRecord>)
+    : null;
+
+  const normEmail = normalizeEmail(authUser.email);
+  let invite: Partial<PendingUserInvite> | null = null;
+  let inviteConsumed = false;
+
+  if (!existing && normEmail && !isRootSuperAdminEmail(normEmail)) {
+    try {
+      const inviteSnap = await getDoc(doc(db, 'pending_invites', normEmail));
+      if (inviteSnap.exists()) {
+        invite = inviteSnap.data() as Partial<PendingUserInvite>;
+        inviteConsumed = true;
+      }
+    } catch {
+      // No invite or no read access — proceed cleanly with default user role
+    }
+  }
+
+  const profile = resolveEffectiveUserProfile({
+    uid: authUser.uid,
+    email: authUser.email,
+    displayName: authUser.displayName,
+    photoURL: authUser.photoURL,
+    existing,
+    invite,
+  });
+
+  await setDoc(userRef, sanitizeForFirestore(profile), { merge: true });
+
+  if (inviteConsumed && normEmail) {
+    try {
+      await deleteDoc(doc(db, 'pending_invites', normEmail));
+    } catch {
+      // ignore cleanup failure if rules restrict delete
+    }
+  }
+
+  return profile;
+}
+
+export async function subscribeToAllUsersInCloud(
+  onUpdate: (users: UserProfileRecord[]) => void,
+  onError?: (err: unknown) => void
+): Promise<() => void> {
+  const app = await ensureFirebaseInitialized();
+  if (!app) {
+    onUpdate([]);
+    return () => {};
+  }
+  const { getFirestore, collection, onSnapshot } = await import(
+    'firebase/firestore'
+  );
+  const db = getFirestore(app);
+  const unsub = onSnapshot(
+    collection(db, 'users'),
+    (snap) => {
+      const list: UserProfileRecord[] = [];
+      snap.forEach((d) => {
+        const raw = d.data() as Partial<UserProfileRecord> | undefined;
+        if (!raw) return;
+        const resolved = resolveEffectiveUserProfile({
+          uid: raw.uid || d.id,
+          email: raw.email,
+          displayName: raw.displayName,
+          photoURL: raw.photoURL,
+          existing: raw,
+          nowIso: raw.lastLoginAt || raw.updatedAt || raw.createdAt,
+        });
+        list.push(resolved);
+      });
+      list.sort((a, b) => {
+        const roleRank = (r: UserRole) =>
+          r === 'superadmin' ? 0 : r === 'admin' ? 1 : 2;
+        const diff = roleRank(a.role) - roleRank(b.role);
+        if (diff !== 0) return diff;
+        return a.email.localeCompare(b.email, 'es');
+      });
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+  return unsub;
+}
+
+export async function subscribeToPendingInvitesInCloud(
+  onUpdate: (invites: PendingUserInvite[]) => void,
+  onError?: (err: unknown) => void
+): Promise<() => void> {
+  const app = await ensureFirebaseInitialized();
+  if (!app) {
+    onUpdate([]);
+    return () => {};
+  }
+  const { getFirestore, collection, onSnapshot } = await import(
+    'firebase/firestore'
+  );
+  const db = getFirestore(app);
+  const unsub = onSnapshot(
+    collection(db, 'pending_invites'),
+    (snap) => {
+      const list: PendingUserInvite[] = [];
+      snap.forEach((d) => {
+        const raw = d.data() as Partial<PendingUserInvite> | undefined;
+        if (!raw) return;
+        const email = normalizeEmail(raw.email || d.id);
+        if (!email) return;
+        const role: UserRole = isRootSuperAdminEmail(email)
+          ? 'superadmin'
+          : (raw.role ?? 'user');
+        list.push({
+          email,
+          displayName: raw.displayName,
+          role,
+          permissions: normalizeUserPermissions(role, raw.permissions, email),
+          active: raw.active ?? true,
+          invitedByEmail: raw.invitedByEmail,
+          createdAt: raw.createdAt || new Date().toISOString(),
+          updatedAt: raw.updatedAt || new Date().toISOString(),
+        });
+      });
+      list.sort((a, b) => a.email.localeCompare(b.email, 'es'));
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+  return unsub;
+}
+
+export async function updateUserProfileAccessInCloud(
+  targetUser: UserProfileRecord,
+  patch: {
+    role?: UserRole;
+    permissions?: UserPermissions;
+    active?: boolean;
+  }
+): Promise<UserProfileRecord> {
+  const app = await ensureFirebaseInitialized();
+  if (!app) {
+    throw new Error('Firebase no inicializado.');
+  }
+
+  const isRoot = isRootSuperAdminEmail(targetUser.email);
+  const nextRole: UserRole = isRoot
+    ? 'superadmin'
+    : (patch.role ?? targetUser.role);
+  const nextPerms = normalizeUserPermissions(
+    nextRole,
+    patch.permissions ?? targetUser.permissions,
+    targetUser.email
+  );
+  const nextActive = isRoot ? true : (patch.active ?? targetUser.active);
+  const updated: UserProfileRecord = {
+    ...targetUser,
+    role: nextRole,
+    permissions: nextPerms,
+    active: nextActive,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const { getFirestore, doc, setDoc } = await import('firebase/firestore');
+  const db = getFirestore(app);
+  await setDoc(
+    doc(db, 'users', targetUser.uid),
+    sanitizeForFirestore(updated),
+    { merge: true }
+  );
+  return updated;
+}
+
+export async function savePendingInviteInCloud(input: {
+  email: string;
+  displayName?: string;
+  role: UserRole;
+  permissions: UserPermissions;
+  active?: boolean;
+  invitedByEmail?: string | null;
+}): Promise<PendingUserInvite> {
+  const email = normalizeEmail(input.email);
+  if (!email || !email.includes('@')) {
+    throw new Error('Introduce un correo electrónico válido.');
+  }
+  if (isRootSuperAdminEmail(email)) {
+    throw new Error(
+      'Este correo pertenece a un Superadministrador Raíz permanente.'
+    );
+  }
+
+  const app = await ensureFirebaseInitialized();
+  if (!app) {
+    throw new Error('Firebase no inicializado.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const invite: PendingUserInvite = {
+    email,
+    displayName: input.displayName?.trim() || undefined,
+    role: input.role,
+    permissions: normalizeUserPermissions(input.role, input.permissions, email),
+    active: input.active ?? true,
+    invitedByEmail: normalizeEmail(input.invitedByEmail) || undefined,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const { getFirestore, doc, setDoc } = await import('firebase/firestore');
+  const db = getFirestore(app);
+  await setDoc(doc(db, 'pending_invites', email), sanitizeForFirestore(invite));
+  return invite;
+}
+
+export async function deletePendingInviteInCloud(email: string): Promise<void> {
+  const norm = normalizeEmail(email);
+  if (!norm) return;
+  const app = await ensureFirebaseInitialized();
+  if (!app) return;
+  const { getFirestore, doc, deleteDoc } = await import('firebase/firestore');
+  const db = getFirestore(app);
+  await deleteDoc(doc(db, 'pending_invites', norm));
+}
+
+// ── SHARED ESTIMATES & SHARED ADMIN CONFIG ──────────────────────────────────
+
+function resolveActorProfile(
+  actor: UserProfileRecord | CloudUserProfile | string
+): UserProfileRecord {
+  if (typeof actor === 'string') {
+    return resolveEffectiveUserProfile({ uid: actor });
+  }
+  if ('role' in actor) {
+    return actor;
+  }
+  return resolveEffectiveUserProfile({
+    uid: actor.uid,
+    email: actor.email,
+    displayName: actor.displayName,
+    photoURL: actor.photoURL,
+  });
+}
+
 export async function pushEstimateToCloud(
-  uid: string,
+  actor: UserProfileRecord | CloudUserProfile | string,
   estimate: Estimate
 ): Promise<void> {
   const app = await ensureFirebaseInitialized();
   if (!app) return;
+  const profile = resolveActorProfile(actor);
+  if (!profile.active) return;
+
+  const ownedEstimate = assignEstimateOwnership(estimate, {
+    uid: profile.uid,
+    email: profile.email,
+    displayName: profile.displayName,
+  });
+
+  if (!canEditEstimate(ownedEstimate, profile)) {
+    return;
+  }
+
   const { getFirestore, doc, setDoc } = await import('firebase/firestore');
   const db = getFirestore(app);
-  const payload = prepareEstimateForCloud(estimate);
-  await setDoc(doc(db, 'users', uid, 'estimates', estimate.id), payload);
+  const payload = prepareEstimateForCloud(ownedEstimate);
+  await setDoc(doc(db, 'estimates', ownedEstimate.id), payload);
 }
 
 export async function deleteEstimateFromCloud(
@@ -496,22 +981,29 @@ export async function deleteEstimateFromCloud(
   if (!app) return;
   const { getFirestore, doc, deleteDoc } = await import('firebase/firestore');
   const db = getFirestore(app);
-  await deleteDoc(doc(db, 'users', uid, 'estimates', estimateId));
+  await deleteDoc(doc(db, 'estimates', estimateId));
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'estimates', estimateId));
+  } catch {
+    // ignore legacy cleanup if absent
+  }
 }
 
 export async function pushAdminSettingsToCloud(
-  uid: string,
+  actor: UserProfileRecord | string,
   settings: AdminSettings
 ): Promise<void> {
   const app = await ensureFirebaseInitialized();
   if (!app) return;
+
+  if (typeof actor !== 'string' && !canEditSharedAdminConfig(actor)) {
+    return;
+  }
+
   const { getFirestore, doc, setDoc } = await import('firebase/firestore');
   const db = getFirestore(app);
-  const payload = sanitizeForFirestore({
-    ...settings,
-    updatedAt: settings.updatedAt ?? new Date().toISOString(),
-  });
-  await setDoc(doc(db, 'users', uid, 'settings', 'admin'), payload);
+  const payload = sanitizeSharedAdminSettings(settings);
+  await setDoc(doc(db, 'shared_config', 'admin'), payload);
 }
 
 export interface CloudFullSyncResult {
@@ -524,61 +1016,178 @@ export interface CloudFullSyncResult {
 }
 
 export async function syncAllWithCloud(
-  uid: string,
+  userOrProfile: UserProfileRecord | string,
   localEstimates: Estimate[],
   localAdmin: AdminSettings,
   locallyDeletedIds?: Set<string>
 ): Promise<CloudFullSyncResult> {
+  const profile =
+    typeof userOrProfile === 'string'
+      ? resolveEffectiveUserProfile({ uid: userOrProfile })
+      : userOrProfile;
+
+  if (!profile.active) {
+    throw new Error(
+      'Tu cuenta está suspendida por un Superadministrador. Sigues pudiendo trabajar en modo local.'
+    );
+  }
+
   const app = await ensureFirebaseInitialized();
   if (!app) {
     throw new Error('Firebase no configurado.');
   }
-  const { getFirestore, collection, doc, getDocs, getDoc, setDoc } =
-    await import('firebase/firestore');
+
+  const {
+    getFirestore,
+    collection,
+    doc,
+    getDocs,
+    getDoc,
+    setDoc,
+    query,
+    where,
+  } = await import('firebase/firestore');
   const db = getFirestore(app);
 
-  // 1. Fetch remote estimates & admin settings
-  const [estimatesSnap, adminSnap] = await Promise.all([
-    getDocs(collection(db, 'users', uid, 'estimates')),
-    getDoc(doc(db, 'users', uid, 'settings', 'admin')),
+  // 1. Stamp ownership on legacy unassigned local estimates & filter to user scope
+  const stampedLocalMap = new Map<string, Estimate>();
+  const scopedLocal = filterEstimatesForUser(localEstimates, profile).map(
+    (est) => {
+      if (!est.ownerUid) {
+        const stamped = assignEstimateOwnership(est, {
+          uid: profile.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+        });
+        stampedLocalMap.set(stamped.id, stamped);
+        return stamped;
+      }
+      return est;
+    }
+  );
+
+  // 2. Query root estimates according to RBAC permissions (strictly matching Security Rules)
+  const estimatesQuery = canViewAllEstimates(profile)
+    ? collection(db, 'estimates')
+    : query(
+        collection(db, 'estimates'),
+        where('ownerUid', '==', profile.uid)
+      );
+
+  const [estimatesSnap, sharedAdminSnap] = await Promise.all([
+    getDocs(estimatesQuery),
+    getDoc(doc(db, 'shared_config', 'admin')),
   ]);
 
-  const remoteEstimates: Estimate[] = [];
+  const remoteById = new Map<string, Estimate>();
   estimatesSnap.forEach((d) => {
     const data = d.data() as Estimate | undefined;
     if (data && typeof data.id === 'string' && data.project) {
-      remoteEstimates.push(data);
+      remoteById.set(data.id, data);
     }
   });
 
-  const remoteAdmin = adminSnap.exists()
-    ? (adminSnap.data() as AdminSettings)
+  // 2b. Best-effort migration read from legacy users/{uid}/estimates subcollection
+  const migratedFromLegacy: Estimate[] = [];
+  try {
+    const legacySnap = await getDocs(
+      collection(db, 'users', profile.uid, 'estimates')
+    );
+    legacySnap.forEach((d) => {
+      const data = d.data() as Estimate | undefined;
+      if (data && typeof data.id === 'string' && data.project && !remoteById.has(data.id)) {
+        const owned = assignEstimateOwnership(data, {
+          uid: profile.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+        });
+        remoteById.set(owned.id, owned);
+        migratedFromLegacy.push(owned);
+      }
+    });
+  } catch {
+    // No legacy estimates or clean start
+  }
+
+  let remoteSharedAdmin: AdminSettings | null = sharedAdminSnap.exists()
+    ? (sharedAdminSnap.data() as AdminSettings)
     : null;
 
-  // 2. Bidirectional timestamp merge
+  // Fallback read of legacy users/{uid}/settings/admin when shared_config/admin doesn't exist yet
+  if (!remoteSharedAdmin && canEditSharedAdminConfig(profile)) {
+    try {
+      const legacyAdminSnap = await getDoc(
+        doc(db, 'users', profile.uid, 'settings', 'admin')
+      );
+      if (legacyAdminSnap.exists()) {
+        remoteSharedAdmin = legacyAdminSnap.data() as AdminSettings;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Bidirectional timestamp merge for estimates
   const estMerge = mergeEstimateListsByUpdatedAt(
-    localEstimates,
-    remoteEstimates,
+    scopedLocal,
+    Array.from(remoteById.values()),
     locallyDeletedIds
   );
-  const adminMerge = mergeAdminSettingsByUpdatedAt(localAdmin, remoteAdmin);
 
-  // 3. Push newer local estimates & admin settings to Firestore
+  // Ensure any local estimate that just received ownerUid is also persisted locally
+  const toSaveLocallyMap = new Map<string, Estimate>();
+  for (const est of estMerge.toSaveLocally) {
+    toSaveLocallyMap.set(est.id, est);
+  }
+  for (const [id, stamped] of stampedLocalMap.entries()) {
+    if (!toSaveLocallyMap.has(id) && estMerge.merged.some((m) => m.id === id)) {
+      toSaveLocallyMap.set(id, stamped);
+    }
+  }
+
+  const pushableEstimates = [...estMerge.toPushRemote, ...migratedFromLegacy].filter(
+    (est) => canEditEstimate(est, profile)
+  );
+
+  // 4. Shared Admin Settings policy: Admins/Superadmins sync bidirectionally; Users consume read-only
+  let adminChangedLocally = false;
+  let mergedAdmin: AdminSettings = localAdmin;
+
+  if (canEditSharedAdminConfig(profile)) {
+    const adminMerge = mergeAdminSettingsByUpdatedAt(
+      localAdmin,
+      remoteSharedAdmin
+    );
+    mergedAdmin = adminMerge.merged;
+    adminChangedLocally = adminMerge.winner === 'local';
+  } else if (remoteSharedAdmin) {
+    mergedAdmin = {
+      ...localAdmin,
+      ...sanitizeSharedAdminSettings(remoteSharedAdmin),
+    };
+    adminChangedLocally = false;
+  }
+
+  // 5. Push authorized updates to Firestore
   await Promise.all([
-    ...estMerge.toPushRemote.map((est) =>
+    ...pushableEstimates.map((est) =>
       setDoc(
-        doc(db, 'users', uid, 'estimates', est.id),
-        prepareEstimateForCloud(est)
+        doc(db, 'estimates', est.id),
+        prepareEstimateForCloud(
+          assignEstimateOwnership(est, {
+            uid: profile.uid,
+            email: profile.email,
+            displayName: profile.displayName,
+          })
+        )
       )
     ),
-    ...(adminMerge.winner === 'local'
+    ...(canEditSharedAdminConfig(profile) &&
+    (adminChangedLocally || !sharedAdminSnap.exists())
       ? [
           setDoc(
-            doc(db, 'users', uid, 'settings', 'admin'),
-            sanitizeForFirestore({
-              ...adminMerge.merged,
-              updatedAt: adminMerge.merged.updatedAt ?? new Date().toISOString(),
-            })
+            doc(db, 'shared_config', 'admin'),
+            sanitizeSharedAdminSettings(mergedAdmin)
           ),
         ]
       : []),
@@ -586,10 +1195,10 @@ export async function syncAllWithCloud(
 
   return {
     mergedEstimates: estMerge.merged,
-    toSaveLocally: estMerge.toSaveLocally,
-    pushedCount: estMerge.toPushRemote.length,
-    mergedAdmin: adminMerge.merged,
-    adminChangedLocally: adminMerge.winner === 'local',
+    toSaveLocally: Array.from(toSaveLocallyMap.values()),
+    pushedCount: pushableEstimates.length,
+    mergedAdmin,
+    adminChangedLocally,
     syncedAt: new Date().toISOString(),
   };
 }

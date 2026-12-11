@@ -21,6 +21,7 @@ import {
   FIRESTORE_SECURITY_RULES_SNIPPET,
   clearFirebaseConfig,
   getStoredFirebaseConfig,
+  hasCustomFirebaseConfigOverride,
   parseFirebaseConfigInput,
   saveFirebaseConfig,
   type CloudSyncStatus,
@@ -83,6 +84,9 @@ export function AdminAiSystemTab({
     storedFb ? JSON.stringify(storedFb, null, 2) : ''
   );
   const [hasFirebaseConfig, setHasFirebaseConfig] = useState(Boolean(storedFb));
+  const [isCustomOverride, setIsCustomOverride] = useState(() =>
+    hasCustomFirebaseConfigOverride()
+  );
   const [cloudMessage, setCloudMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -152,6 +156,7 @@ export function AdminAiSystemTab({
       saveFirebaseConfig(parsed);
       setFirebaseConfigInput(JSON.stringify(parsed, null, 2));
       setHasFirebaseConfig(true);
+      setIsCustomOverride(true);
       setCloudMessage({
         type: 'success',
         text: `Configuración de Firebase (${parsed.projectId}) guardada localmente. Ya puedes conectar con Google.`,
@@ -168,11 +173,12 @@ export function AdminAiSystemTab({
   const handleClearFirebaseConfig = () => {
     clearFirebaseConfig();
     const afterEnv = getStoredFirebaseConfig();
-    setFirebaseConfigInput(afterEnv ? JSON.stringify(afterEnv, null, 2) : '');
-    setHasFirebaseConfig(Boolean(afterEnv));
+    setFirebaseConfigInput(JSON.stringify(afterEnv, null, 2));
+    setHasFirebaseConfig(true);
+    setIsCustomOverride(false);
     setCloudMessage({
       type: 'success',
-      text: 'Configuración Firebase local eliminada. El modo Local-First sigue activo.',
+      text: 'Configuración personalizada eliminada. Restaurado proyecto base ribax-web por defecto.',
     });
     onCloudConfigChanged?.();
   };
@@ -220,7 +226,11 @@ export function AdminAiSystemTab({
                 <span>Conectado: {cloudUser.email || cloudUser.displayName || 'Google'}</span>
               </>
             ) : hasFirebaseConfig ? (
-              <span>Configurado · Sin sesión ({cloudStatus})</span>
+              <span>
+                {isCustomOverride
+                  ? `Override personalizado (${cloudStatus})`
+                  : 'Proyecto base ribax-web listo'}
+              </span>
             ) : (
               <span>No configurado (Modo Local-First)</span>
             )}
@@ -321,14 +331,14 @@ export function AdminAiSystemTab({
               </button>
             )}
 
-            {hasFirebaseConfig && (
+            {isCustomOverride && (
               <button
                 type="button"
                 onClick={handleClearFirebaseConfig}
                 className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Borrar Config</span>
+                <span>Restaurar ribax-web por defecto</span>
               </button>
             )}
           </div>
@@ -352,7 +362,7 @@ export function AdminAiSystemTab({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-bold flex items-center gap-1.5 text-foreground">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-              Reglas de Seguridad Firestore (aislamiento estricto por usuario UID)
+              Reglas de Seguridad Firestore (RBAC Multi-usuario + Superadmins raíz)
             </span>
             <button
               type="button"

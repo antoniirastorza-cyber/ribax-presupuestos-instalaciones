@@ -13,6 +13,7 @@ import {
   RefreshCw,
   LogOut,
   Settings,
+  Users,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
 import { Stepper } from './Stepper';
@@ -28,6 +29,7 @@ import type {
   EstimateStatus,
   EstimateStepNumber,
   InstallerAgent,
+  UserProfileRecord,
 } from '../../types/domain';
 import {
   LocalEstimateRepository,
@@ -38,9 +40,19 @@ import {
 } from '../../services/storage/admin-settings';
 import { applyAdminCostsToEstimate } from '../../lib/catalog/base-catalog';
 import {
+  assignEstimateOwnership,
+  canEditAllEstimates,
+  canEditEstimate,
+  canEditSharedAdminConfig,
+  canUserAccessAdminTab,
+  canViewAllEstimates,
   deleteEstimateFromCloud,
+  ensureUserProfileInCloud,
+  filterEstimatesForUser,
   formatCloudAuthError,
   getStoredFirebaseConfig,
+  getUserRoleLabel,
+  normalizeEmail,
   pushAdminSettingsToCloud,
   pushEstimateToCloud,
   signInWithGoogleCloud,
@@ -58,7 +70,10 @@ const adminService = new LocalAdminSettingsService();
 
 const ACTIVE_ESTIMATE_KEY = 'ribax_active_estimate_id';
 
-function createEmptyEstimate(defaultInstaller?: InstallerAgent): Estimate {
+function createEmptyEstimate(
+  defaultInstaller?: InstallerAgent,
+  owner?: { uid: string; email?: string | null; displayName?: string | null } | null
+): Estimate {
   const now = new Date();
   const year = now.getFullYear();
   const randomSuffix = Math.floor(Math.random() * 900 + 100);
@@ -68,6 +83,16 @@ function createEmptyEstimate(defaultInstaller?: InstallerAgent): Estimate {
     version: 1,
     status: 'draft',
     lastActiveStep: 1,
+    ...(owner
+      ? {
+          ownerUid: owner.uid,
+          ownerEmail: normalizeEmail(owner.email) || undefined,
+          ownerName:
+            (owner.displayName ?? '').trim() ||
+            normalizeEmail(owner.email) ||
+            owner.uid,
+        }
+      : {}),
     project: {
       id: `proj-${Date.now()}`,
       referenceNumber: `PRE-${year}-${randomSuffix}`,
@@ -149,6 +174,7 @@ export function AppShell() {
     Boolean(getStoredFirebaseConfig())
   );
   const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
+  const [cloudProfile, setCloudProfile] = useState<UserProfileRecord | null>(null);
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() =>
     getStoredFirebaseConfig() ? 'signed_out' : 'unconfigured'
   );
@@ -160,6 +186,7 @@ export function AppShell() {
   const cloudPushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const estimateRef = useRef<Estimate | null>(null);
   const cloudUserRef = useRef<CloudUserProfile | null>(null);
+  const cloudProfileRef = useRef<UserProfileRecord | null>(null);
   const deletedEstimateIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -169,6 +196,10 @@ export function AppShell() {
   useEffect(() => {
     cloudUserRef.current = cloudUser;
   }, [cloudUser]);
+
+  useEffect(() => {
+    cloudProfileRef.current = cloudProfile;
+  }, [cloudProfile]);
 
   const refreshSavedEstimates = useCallback(async () => {
     try {
@@ -188,7 +219,9 @@ export function AppShell() {
 
   const scheduleCloudEstimatePush = useCallback((est: Estimate) => {
     const user = cloudUserRef.current;
-    if (!user || !getStoredFirebaseConfig()) return;
+    const profile = cloudProfileRef.current;
+    if (!user || !profile || !profile.active || !getStoredFirebaseConfig()) return;
+    if (!canEditEstimate(est, profile)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setCloudStatus('offline');
       return;
@@ -201,7 +234,7 @@ export function AppShell() {
     cloudPushTimeoutRef.current = setTimeout(async () => {
       try {
         setCloudStatus('syncing');
-        await pushEstimateToCloud(user.uid, est);
+        await pushEstimateToCloud(profile, est);
         setCloudStatus('synced');
         setCloudLastSyncedAt(new Date().toISOString());
         setCloudError(null);
@@ -216,9 +249,14 @@ export function AppShell() {
   }, []);
 
   const handleCloudSyncNow = useCallback(
-    async (explicitUser?: CloudUserProfile | null) => {
-      const targetUser = explicitUser ?? cloudUserRef.current;
-      if (!targetUser || !getStoredFirebaseConfig()) return;
+    async (explicitProfile?: UserProfileRecord | null) => {
+      let targetProfile = explicitProfile ?? cloudProfileRef.current;
+      if (!targetProfile && cloudUserRef.current) {
+        targetProfile = await ensureUserProfileInCloud(cloudUserRef.current);
+        setCloudProfile(targetProfile);
+        cloudProfileRef.current = targetProfile;
+      }
+      if (!targetProfile || !getStoredFirebaseConfig()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setCloudStatus('offline');
         return;
@@ -233,7 +271,7 @@ export function AppShell() {
           adminService.getAdminSettings(),
         ]);
         const result = await syncAllWithCloud(
-          targetUser.uid,
+          targetProfile,
           localList,
           localAdmin,
           deletedEstimateIdsRef.current
@@ -271,7 +309,8 @@ export function AppShell() {
           setAdminSettingsVersion((v) => v + 1);
         }
 
-        setSavedEstimates(result.mergedEstimates);
+        const allStored = await estimateRepo.listEstimates();
+        setSavedEstimates(allStored);
         setCloudStatus('synced');
         setCloudLastSyncedAt(result.syncedAt);
       } catch (err) {
@@ -376,8 +415,22 @@ export function AppShell() {
       if (!active) return;
       setCloudUser(user);
       if (user) {
-        void handleCloudSyncNow(user);
+        ensureUserProfileInCloud(user)
+          .then((profile) => {
+            if (!active) return;
+            setCloudProfile(profile);
+            cloudProfileRef.current = profile;
+            void handleCloudSyncNow(profile);
+          })
+          .catch((err) => {
+            if (!active) return;
+            console.warn('Error cargando perfil RBAC de usuario:', err);
+            setCloudStatus('error');
+            setCloudError(formatCloudAuthError(err));
+          });
       } else {
+        setCloudProfile(null);
+        cloudProfileRef.current = null;
         setCloudStatus('signed_out');
       }
     })
@@ -410,8 +463,8 @@ export function AppShell() {
       }
     };
     const handleOnline = () => {
-      if (cloudUserRef.current) {
-        void handleCloudSyncNow(cloudUserRef.current);
+      if (cloudProfileRef.current) {
+        void handleCloudSyncNow(cloudProfileRef.current);
       }
     };
     window.addEventListener('offline', handleOffline);
@@ -545,7 +598,8 @@ export function AppShell() {
       adminService.getDefaultInstallerCompany(),
     ]);
     const newEst = createEmptyEstimate(
-      defaultAdminCompany ?? settings.defaultInstallerProfile
+      defaultAdminCompany ?? settings.defaultInstallerProfile,
+      cloudProfileRef.current ?? cloudUserRef.current
     );
     await estimateRepo.save(newEst);
     if (typeof localStorage !== 'undefined') {
@@ -577,9 +631,20 @@ export function AppShell() {
   const handleDuplicateSavedEstimate = async (id: string) => {
     await flushActiveEstimateNow();
     const duplicated = await estimateRepo.duplicateEstimate(id);
-    await refreshSavedEstimates();
     if (duplicated) {
-      scheduleCloudEstimatePush(duplicated);
+      const actor = cloudProfileRef.current ?? cloudUserRef.current;
+      let finalDup = duplicated;
+      if (actor && duplicated.ownerUid !== actor.uid) {
+        finalDup = assignEstimateOwnership(
+          { ...duplicated, ownerUid: undefined, ownerEmail: undefined, ownerName: undefined },
+          { uid: actor.uid, email: actor.email, displayName: actor.displayName }
+        );
+        await estimateRepo.save(finalDup);
+      }
+      await refreshSavedEstimates();
+      scheduleCloudEstimatePush(finalDup);
+    } else {
+      await refreshSavedEstimates();
     }
   };
 
@@ -587,6 +652,10 @@ export function AppShell() {
     id: string,
     status: EstimateStatus
   ) => {
+    const target = await estimateRepo.getById(id);
+    if (target && !canEditEstimate(target, cloudProfileRef.current)) {
+      return;
+    }
     const updated = await estimateRepo.updateEstimateStatus(id, status);
     await refreshSavedEstimates();
     if (updated) {
@@ -598,15 +667,23 @@ export function AppShell() {
   };
 
   const handleDeleteSavedEstimate = async (id: string) => {
+    const target = await estimateRepo.getById(id);
+    if (target && !canEditEstimate(target, cloudProfileRef.current)) {
+      return;
+    }
     deletedEstimateIdsRef.current.add(id);
     await estimateRepo.deleteEstimate(id);
     if (cloudUserRef.current) {
       void deleteEstimateFromCloud(cloudUserRef.current.uid, id).catch(() => {});
     }
-    const remaining = await refreshSavedEstimates();
+    const remainingAll = await refreshSavedEstimates();
+    const remainingVisible = filterEstimatesForUser(
+      remainingAll,
+      cloudProfileRef.current
+    );
     if (estimateRef.current?.id === id) {
-      if (remaining.length > 0) {
-        const next = remaining[0];
+      if (remainingVisible.length > 0) {
+        const next = remainingVisible[0];
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem(ACTIVE_ESTIMATE_KEY, next.id);
         }
@@ -624,7 +701,10 @@ export function AppShell() {
     try {
       const user = await signInWithGoogleCloud();
       setCloudUser(user);
-      await handleCloudSyncNow(user);
+      const profile = await ensureUserProfileInCloud(user);
+      setCloudProfile(profile);
+      cloudProfileRef.current = profile;
+      await handleCloudSyncNow(profile);
     } catch (err) {
       const friendly = formatCloudAuthError(err);
       setCloudError(friendly);
@@ -636,9 +716,14 @@ export function AppShell() {
   const handleCloudSignOut = async () => {
     await signOutCloud();
     setCloudUser(null);
+    setCloudProfile(null);
+    cloudProfileRef.current = null;
     setCloudStatus(getStoredFirebaseConfig() ? 'signed_out' : 'unconfigured');
     setIsCloudMenuOpen(false);
+    await refreshSavedEstimates();
   };
+
+  const visibleEstimates = filterEstimatesForUser(savedEstimates, cloudProfile);
 
   if (isLoading || !estimate) {
     return (
@@ -711,7 +796,7 @@ export function AppShell() {
               <FolderOpen className="w-3.5 h-3.5 text-primary" />
               <span className="hidden sm:inline">Mis Presupuestos</span>
               <span className="px-1.5 py-0.2 rounded-full bg-primary/15 text-primary font-mono text-[10px] font-bold">
-                {savedEstimates.length}
+                {visibleEstimates.length}
               </span>
             </button>
 
@@ -790,9 +875,29 @@ export function AppShell() {
               {isCloudMenuOpen && cloudUser && (
                 <div className="absolute right-0 mt-2 w-72 rounded-xl border border-border bg-card shadow-xl p-3 space-y-2.5 z-40">
                   <div className="space-y-0.5 pb-2 border-b border-border">
-                    <p className="text-xs font-bold text-foreground truncate">
-                      {cloudUser.displayName || 'Cuenta Google'}
-                    </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-foreground truncate">
+                        {cloudUser.displayName || 'Cuenta Google'}
+                      </p>
+                      {cloudProfile && (
+                        <span
+                          className={cn(
+                            'text-[10px] font-bold px-2 py-0.2 rounded-full border shrink-0',
+                            !cloudProfile.active
+                              ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                              : cloudProfile.role === 'superadmin'
+                                ? 'border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : cloudProfile.role === 'admin'
+                                  ? 'border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                  : 'border-border bg-muted text-muted-foreground'
+                          )}
+                        >
+                          {!cloudProfile.active
+                            ? 'Suspendido'
+                            : getUserRoleLabel(cloudProfile.role)}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-muted-foreground truncate">
                       {cloudUser.email}
                     </p>
@@ -813,7 +918,7 @@ export function AppShell() {
                   <div className="flex flex-col gap-1.5">
                     <button
                       type="button"
-                      onClick={() => void handleCloudSyncNow(cloudUser)}
+                      onClick={() => void handleCloudSyncNow(cloudProfile)}
                       className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90"
                     >
                       <RefreshCw
@@ -824,14 +929,26 @@ export function AppShell() {
                       />
                       <span>Sincronizar ahora</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => openAdminAtTab('ai_security')}
-                      className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold"
-                    >
-                      <Settings className="w-3.5 h-3.5" />
-                      <span>Configurar Nube / Reglas</span>
-                    </button>
+                    {canUserAccessAdminTab('users', cloudProfile) && (
+                      <button
+                        type="button"
+                        onClick={() => openAdminAtTab('users')}
+                        className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold"
+                      >
+                        <Users className="w-3.5 h-3.5 text-primary" />
+                        <span>Usuarios y Permisos</span>
+                      </button>
+                    )}
+                    {canUserAccessAdminTab('ai_security', cloudProfile) && (
+                      <button
+                        type="button"
+                        onClick={() => openAdminAtTab('ai_security')}
+                        className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold"
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        <span>Configurar Nube / Reglas</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleCloudSignOut()}
@@ -944,7 +1061,7 @@ export function AppShell() {
       <EstimatesManagerModal
         isOpen={isEstimatesModalOpen}
         onClose={() => setIsEstimatesModalOpen(false)}
-        estimates={savedEstimates}
+        estimates={visibleEstimates}
         activeEstimateId={estimate.id}
         onSelectEstimate={(est) => {
           void handleOpenSavedEstimate(est);
@@ -961,6 +1078,9 @@ export function AppShell() {
         onChangeStatus={(id, status) => {
           void handleUpdateSavedEstimateStatus(id, status);
         }}
+        canViewAllEstimates={canViewAllEstimates(cloudProfile)}
+        canEditAllEstimates={canEditAllEstimates(cloudProfile)}
+        currentUserUid={cloudProfile?.uid ?? cloudUser?.uid ?? null}
       />
 
       {/* MODAL DE ADMINISTRACIÓN CENTRALIZADO */}
@@ -1025,18 +1145,21 @@ export function AppShell() {
           setAdminSettingsVersion((v) => v + 1);
         }}
         onAdminSettingsSaved={(updatedSettings) => {
-          const user = cloudUserRef.current;
-          if (user && getStoredFirebaseConfig()) {
-            void pushAdminSettingsToCloud(user.uid, updatedSettings).catch(() => {});
+          const profile = cloudProfileRef.current;
+          if (profile && canEditSharedAdminConfig(profile) && getStoredFirebaseConfig()) {
+            void pushAdminSettingsToCloud(profile, updatedSettings).catch(() => {});
           }
         }}
         cloudUser={cloudUser}
+        cloudProfile={cloudProfile}
         cloudStatus={cloudStatus}
         onCloudConfigChanged={() => {
           const nextCfg = getStoredFirebaseConfig();
           setHasCloudConfig(Boolean(nextCfg));
           if (!nextCfg) {
             setCloudUser(null);
+            setCloudProfile(null);
+            cloudProfileRef.current = null;
             setCloudStatus('unconfigured');
           } else {
             setCloudStatus((prev) =>
@@ -1048,7 +1171,7 @@ export function AppShell() {
         onCloudSignIn={handleCloudSignIn}
         onCloudSignOut={handleCloudSignOut}
         onCloudSyncNow={async () => {
-          await handleCloudSyncNow(cloudUserRef.current);
+          await handleCloudSyncNow(cloudProfileRef.current);
         }}
       />
     </div>

@@ -9,11 +9,13 @@ import {
   Search,
   Trash2,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import type { Estimate, EstimateStatus } from '../../types/domain';
 import { cn } from '../../lib/utils';
 import { formatCurrency } from '../../lib/math/money';
+import { normalizeEmail } from '../../lib/cloud/rbac';
 
 export type EstimateFilterGroup = 'all' | 'draft' | 'sent' | 'approved' | 'rejected';
 
@@ -28,6 +30,9 @@ interface EstimatesManagerModalProps {
   onDeleteEstimate: (id: string) => void;
   onChangeStatus: (id: string, status: EstimateStatus) => void;
   showModeBadge?: boolean;
+  canViewAllEstimates?: boolean;
+  canEditAllEstimates?: boolean;
+  currentUserUid?: string | null;
 }
 
 const STEP_LABELS: Record<number, string> = {
@@ -96,9 +101,34 @@ export function EstimatesManagerModal({
   onDeleteEstimate,
   onChangeStatus,
   showModeBadge = true,
+  canViewAllEstimates = false,
+  canEditAllEstimates = false,
+  currentUserUid = null,
 }: EstimatesManagerModalProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<EstimateFilterGroup>('all');
+  const [ownerFilter, setOwnerFilter] = useState<string>('all');
+
+  const ownerOptions = useMemo(() => {
+    if (!canViewAllEstimates) return [];
+    const byEmail = new Map<string, { email: string; label: string; count: number }>();
+    for (const est of estimates) {
+      const email = normalizeEmail(est.ownerEmail);
+      if (!email) continue;
+      const existing = byEmail.get(email);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const label = est.ownerName?.trim()
+          ? `${est.ownerName.trim()} (${email})`
+          : email;
+        byEmail.set(email, { email, label, count: 1 });
+      }
+    }
+    return Array.from(byEmail.values()).sort((a, b) =>
+      a.email.localeCompare(b.email, 'es')
+    );
+  }, [canViewAllEstimates, estimates]);
 
   const counts = useMemo(() => {
     const map: Record<EstimateFilterGroup, number> = {
@@ -120,6 +150,13 @@ export function EstimatesManagerModal({
       if (statusFilter !== 'all' && mapStatusToGroup(est.status) !== statusFilter) {
         return false;
       }
+      if (
+        canViewAllEstimates &&
+        ownerFilter !== 'all' &&
+        normalizeEmail(est.ownerEmail) !== ownerFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       const haystack = [
         est.project.referenceNumber,
@@ -128,13 +165,15 @@ export function EstimatesManagerModal({
         est.project.city,
         est.client.name,
         est.client.nifCif,
+        est.ownerEmail,
+        est.ownerName,
       ]
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [estimates, searchTerm, statusFilter]);
+  }, [estimates, searchTerm, statusFilter, canViewAllEstimates, ownerFilter]);
 
   if (!isOpen) return null;
 
@@ -206,7 +245,28 @@ export function EstimatesManagerModal({
               />
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {canViewAllEstimates && ownerOptions.length > 0 && (
+                <div className="inline-flex items-center gap-1.5 mr-1">
+                  <Users className="w-3.5 h-3.5 text-primary shrink-0" />
+                  <select
+                    aria-label="Filtrar presupuestos por usuario"
+                    value={ownerFilter}
+                    onChange={(e) => setOwnerFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-ring"
+                  >
+                    <option value="all">
+                      Todos los usuarios ({estimates.length})
+                    </option>
+                    {ownerOptions.map((opt) => (
+                      <option key={opt.email} value={opt.email}>
+                        {opt.label} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {filterOptions.map((opt) => (
                 <button
                   key={opt.id}
@@ -247,6 +307,15 @@ export function EstimatesManagerModal({
               );
               const statusGroup = mapStatusToGroup(est.status);
               const isModeB = showModeBadge && isModeBEstimate(est);
+              const isForeign =
+                Boolean(currentUserUid && est.ownerUid && est.ownerUid !== currentUserUid);
+              const canModify =
+                !currentUserUid ||
+                !est.ownerUid ||
+                est.ownerUid === currentUserUid ||
+                Boolean(canEditAllEstimates);
+              const ownerLabel =
+                est.ownerName?.trim() || est.ownerEmail?.trim() || '';
 
               return (
                 <div
@@ -284,11 +353,13 @@ export function EstimatesManagerModal({
                         <select
                           aria-label={`Estado de ${est.project.referenceNumber}`}
                           value={statusGroup}
+                          disabled={!canModify}
                           onChange={(e) =>
                             onChangeStatus(est.id, e.target.value as EstimateStatus)
                           }
                           className={cn(
-                            'text-[11px] font-bold px-2 py-0.5 rounded-full border cursor-pointer focus:outline-none focus:ring-2 focus:ring-ring',
+                            'text-[11px] font-bold px-2 py-0.5 rounded-full border focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-65 disabled:cursor-not-allowed',
+                            canModify ? 'cursor-pointer' : '',
                             getStatusBadgeClasses(est.status)
                           )}
                         >
@@ -297,6 +368,16 @@ export function EstimatesManagerModal({
                           <option value="approved">Aceptado</option>
                           <option value="rejected">Rechazado</option>
                         </select>
+                        {canViewAllEstimates && ownerLabel && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300">
+                            Propietario: {ownerLabel}
+                          </span>
+                        )}
+                        {isForeign && !canModify && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full border border-border bg-muted text-muted-foreground">
+                            Solo lectura
+                          </span>
+                        )}
                       </div>
 
                       <h3 className="text-sm sm:text-base font-bold text-foreground truncate">
@@ -368,25 +449,27 @@ export function EstimatesManagerModal({
                           <span>Duplicar</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const ref = est.project.referenceNumber || est.id;
-                            const ok =
-                              typeof window === 'undefined' ||
-                              window.confirm(
-                                `¿Eliminar definitivamente el presupuesto ${ref}? Esta acción no se puede deshacer.`
-                              );
-                            if (ok) {
-                              onDeleteEstimate(est.id);
-                            }
-                          }}
-                          title="Eliminar presupuesto"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Eliminar</span>
-                        </button>
+                        {canModify && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ref = est.project.referenceNumber || est.id;
+                              const ok =
+                                typeof window === 'undefined' ||
+                                window.confirm(
+                                  `¿Eliminar definitivamente el presupuesto ${ref}? Esta acción no se puede deshacer.`
+                                );
+                              if (ok) {
+                                onDeleteEstimate(est.id);
+                              }
+                            }}
+                            title="Eliminar presupuesto"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-destructive/30 text-destructive hover:bg-destructive/10 text-xs font-semibold"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Eliminar</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
