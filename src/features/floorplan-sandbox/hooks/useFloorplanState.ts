@@ -38,6 +38,10 @@ import {
   OPENING_PRESETS,
   ROOM_TYPE_PRESETS,
 } from '../lib/mep-catalog';
+import {
+  needsFloorplanNormalization,
+  normalizeFloorplanProject,
+} from '../lib/floorplan-normalizer';
 import { createEmptyFloorplanProject } from '../lib/importers';
 import { loadFloorplanProject, saveFloorplanProject } from '../lib/storage';
 
@@ -59,11 +63,20 @@ export interface UseFloorplanStateOptions {
   onProjectChange?: (project: FloorplanProject) => void;
 }
 
+function ensureNormalizedProject(project?: FloorplanProject): FloorplanProject {
+  if (!project) {
+    return createEmptyFloorplanProject();
+  }
+  return needsFloorplanNormalization(project)
+    ? normalizeFloorplanProject(project)
+    : project;
+}
+
 export function useFloorplanState(options?: UseFloorplanStateOptions) {
   const isEmbedded = Boolean(options?.embedded);
   const [history, setHistory] = useState<FloorplanHistoryState>(() => ({
     past: [],
-    present: options?.initialProject ?? createEmptyFloorplanProject(),
+    present: ensureNormalizedProject(options?.initialProject),
     future: [],
   }));
   const [hydrated, setHydrated] = useState(isEmbedded);
@@ -114,7 +127,7 @@ export function useFloorplanState(options?: UseFloorplanStateOptions) {
   // En modo embebido: sincronizar cambios externos (ej. importar borrador o nuevas plantas del Paso 1)
   useEffect(() => {
     if (!isEmbedded || !options?.initialProject) return;
-    const incoming = options.initialProject;
+    const incoming = ensureNormalizedProject(options.initialProject);
     if (incoming === lastEmittedProjectRef.current) return;
     skipNextEmitRef.current = true;
     lastEmittedProjectRef.current = incoming;
@@ -877,7 +890,8 @@ export function useFloorplanState(options?: UseFloorplanStateOptions) {
 
   const loadWholeProject = useCallback(
     (nextProject: FloorplanProject) => {
-      commit(() => nextProject);
+      const safeProject = ensureNormalizedProject(nextProject);
+      commit(() => safeProject);
       setSelection(null);
       setToolMode({ kind: 'select' });
     },

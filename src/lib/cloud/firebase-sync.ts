@@ -674,6 +674,10 @@ export async function signInWithGoogleCloud(): Promise<CloudUserProfile> {
   };
 }
 
+export async function switchGoogleAccountCloud(): Promise<CloudUserProfile> {
+  return signInWithGoogleCloud();
+}
+
 export async function signOutCloud(): Promise<void> {
   const app = await ensureFirebaseInitialized();
   if (!app) return;

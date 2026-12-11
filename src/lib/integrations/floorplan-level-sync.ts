@@ -1,5 +1,9 @@
 import type { Estimate } from '../../types/domain';
 import type { FloorLevel, FloorplanProject } from '../../features/floorplan-sandbox/types/floorplan';
+import {
+  needsFloorplanNormalization,
+  normalizeFloorplanProject,
+} from '../../features/floorplan-sandbox/lib/floorplan-normalizer';
 import { createEmptyFloorplanProject } from '../../features/floorplan-sandbox/lib/importers';
 import { loadFloorplanProject } from '../../features/floorplan-sandbox/lib/storage';
 
@@ -47,13 +51,20 @@ export function syncBuildingLevelsToFloorplan(
     };
   }
 
-  const existingIds = new Set(existingProject.floors.map((f) => f.id));
+  const normalizedExisting = needsFloorplanNormalization(existingProject)
+    ? normalizeFloorplanProject(
+        existingProject,
+        estimate.project.title?.trim() || 'Plano de Obra 2D'
+      )
+    : existingProject;
+
+  const existingIds = new Set(normalizedExisting.floors.map((f) => f.id));
   const existingNames = new Set(
-    existingProject.floors.map((f) => f.name.trim().toLowerCase())
+    normalizedExisting.floors.map((f) => f.name.trim().toLowerCase())
   );
 
   const appendedFloors: FloorLevel[] = [];
-  let nextElevation = existingProject.floors.reduce(
+  let nextElevation = normalizedExisting.floors.reduce(
     (maxVal, fl) => Math.max(maxVal, fl.elevationOrder),
     -1
   );
@@ -73,13 +84,13 @@ export function syncBuildingLevelsToFloorplan(
   }
 
   if (appendedFloors.length === 0) {
-    return existingProject;
+    return normalizedExisting;
   }
 
   return {
-    ...existingProject,
+    ...normalizedExisting,
     updatedAt: new Date().toISOString(),
-    floors: [...existingProject.floors, ...appendedFloors],
+    floors: [...normalizedExisting.floors, ...appendedFloors],
   };
 }
 
@@ -89,7 +100,10 @@ export function syncBuildingLevelsToFloorplan(
  */
 export async function loadStandaloneSandboxDraft(): Promise<FloorplanProject | null> {
   try {
-    const candidate = await loadFloorplanProject();
+    const rawCandidate = await loadFloorplanProject();
+    const candidate = needsFloorplanNormalization(rawCandidate)
+      ? normalizeFloorplanProject(rawCandidate)
+      : rawCandidate;
     if (
       candidate.rooms.length > 0 ||
       candidate.mepElements.length > 0 ||

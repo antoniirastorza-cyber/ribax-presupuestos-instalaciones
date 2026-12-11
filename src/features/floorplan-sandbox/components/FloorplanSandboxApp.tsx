@@ -1,4 +1,4 @@
-import { Suspense, lazy, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,7 +25,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { FloorplanErrorBoundary } from '../../../components/common/FloorplanErrorBoundary';
 import { ThemeToggle } from '../../../components/layout/ThemeToggle';
+import { markFloorplanMountedHealthy } from '../../../lib/navigation/chunk-error';
+import { buildAppBaseUrl } from '../../../lib/navigation/sandbox-url';
 import { useFloorplanState } from '../hooks/useFloorplanState';
 import {
   createDemoFloorplanProject,
@@ -155,6 +158,10 @@ export default function FloorplanSandboxApp({
   const svgElementRef = useRef<SVGSVGElement | null>(null);
   const canvas3dRef = useRef<HTMLCanvasElement | null>(null);
 
+  useEffect(() => {
+    markFloorplanMountedHealthy();
+  }, []);
+
   const normativeReport = useMemo(
     () =>
       validateFloorplanNormative(
@@ -264,7 +271,7 @@ export default function FloorplanSandboxApp({
   };
 
   const handleReturnToV1 = () => {
-    window.location.href = `${window.location.origin}${window.location.pathname}`;
+    window.location.href = buildAppBaseUrl();
   };
 
   const handleAddFloor = () => {
@@ -839,28 +846,30 @@ export default function FloorplanSandboxApp({
 
         {(viewportMode === '3d' || viewportMode === 'split') && (
           <div className={viewportMode === 'split' ? 'w-1/2 h-full flex' : 'flex-1 h-full flex'}>
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center bg-background text-muted-foreground text-xs">
-                  Cargando motor 3D Rayos X (Three.js)...
-                </div>
-              }
-            >
-              <Floorplan3DView
-                floor={activeFloor}
-                rooms={activeRooms}
-                openings={activeOpenings}
-                mepElements={activeMep}
-                routingResult={routingResult}
-                normativeAlerts={normativeReport.alerts}
-                layers={layers}
-                selection={selection}
-                onSelect={setSelection}
-                onRegisterCanvasElement={(el) => {
-                  canvas3dRef.current = el;
-                }}
-              />
-            </Suspense>
+            <FloorplanErrorBoundary contextLabel="el Visor 3D Rayos X">
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center bg-background text-muted-foreground text-xs">
+                    Cargando motor 3D Rayos X (Three.js)...
+                  </div>
+                }
+              >
+                <Floorplan3DView
+                  floor={activeFloor}
+                  rooms={activeRooms}
+                  openings={activeOpenings}
+                  mepElements={activeMep}
+                  routingResult={routingResult}
+                  normativeAlerts={normativeReport.alerts}
+                  layers={layers}
+                  selection={selection}
+                  onSelect={setSelection}
+                  onRegisterCanvasElement={(el) => {
+                    canvas3dRef.current = el;
+                  }}
+                />
+              </Suspense>
+            </FloorplanErrorBoundary>
           </div>
         )}
 

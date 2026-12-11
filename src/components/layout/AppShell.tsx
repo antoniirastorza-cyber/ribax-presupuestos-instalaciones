@@ -13,10 +13,12 @@ import {
   RefreshCw,
   LogOut,
   Settings,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
 import { Stepper } from './Stepper';
+import { AuthGateScreen } from '../auth/AuthGateScreen';
 import { Step1ProjectAgents } from '../steps/Step1ProjectAgents';
 import { Step2ScopeWorksheet } from '../steps/Step2ScopeWorksheet';
 import { Step3MarginsAndTax } from '../steps/Step3MarginsAndTax';
@@ -58,10 +60,17 @@ import {
   signInWithGoogleCloud,
   signOutCloud,
   subscribeToCloudAuth,
+  switchGoogleAccountCloud,
   syncAllWithCloud,
   type CloudSyncStatus,
   type CloudUserProfile,
 } from '../../lib/cloud/firebase-sync';
+import {
+  clearLocalOfflineSession,
+  enterLocalOfflineSession,
+  hasLocalOfflineSession,
+  shouldShowAuthGate,
+} from '../../lib/cloud/auth-gate';
 import { cn } from '../../lib/utils';
 
 const estimateRepo = new LocalEstimateRepository();
@@ -181,6 +190,13 @@ export function AppShell() {
   const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [isCloudMenuOpen, setIsCloudMenuOpen] = useState(false);
+  const [authReady, setAuthReady] = useState<boolean>(
+    () => !getStoredFirebaseConfig()
+  );
+  const [localOfflineAccepted, setLocalOfflineAccepted] = useState<boolean>(() =>
+    hasLocalOfflineSession()
+  );
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
 
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cloudPushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -311,6 +327,40 @@ export function AppShell() {
 
         const allStored = await estimateRepo.listEstimates();
         setSavedEstimates(allStored);
+
+        const activeNow = estimateRef.current;
+        const canStillViewActive = activeNow
+          ? filterEstimatesForUser([activeNow], targetProfile).length > 0
+          : false;
+
+        if (!canStillViewActive) {
+          const visibleForUser = filterEstimatesForUser(allStored, targetProfile);
+          if (visibleForUser.length > 0) {
+            const nextEst = visibleForUser[0];
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem(ACTIVE_ESTIMATE_KEY, nextEst.id);
+            }
+            setEstimate(nextEst);
+            setCurrentStep(nextEst.lastActiveStep ?? 1);
+          } else {
+            const [settings, defaultAdminCompany] = await Promise.all([
+              settingsRepo.getSettings(),
+              adminService.getDefaultInstallerCompany(),
+            ]);
+            const fresh = createEmptyEstimate(
+              defaultAdminCompany ?? settings.defaultInstallerProfile,
+              targetProfile
+            );
+            await estimateRepo.save(fresh);
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem(ACTIVE_ESTIMATE_KEY, fresh.id);
+            }
+            setEstimate(fresh);
+            setCurrentStep(1);
+            setSavedEstimates(await estimateRepo.listEstimates());
+          }
+        }
+
         setCloudStatus('synced');
         setCloudLastSyncedAt(result.syncedAt);
       } catch (err) {
@@ -410,11 +460,21 @@ export function AppShell() {
     }
     let active = true;
     let unsubscribeAuth: (() => void) | undefined;
+    const readyFallbackTimer = setTimeout(() => {
+      if (active) {
+        setAuthReady(true);
+      }
+    }, 2500);
 
     subscribeToCloudAuth((user) => {
       if (!active) return;
+      clearTimeout(readyFallbackTimer);
+      setAuthReady(true);
       setCloudUser(user);
+      cloudUserRef.current = user;
       if (user) {
+        clearLocalOfflineSession();
+        setLocalOfflineAccepted(false);
         ensureUserProfileInCloud(user)
           .then((profile) => {
             if (!active) return;
@@ -443,6 +503,8 @@ export function AppShell() {
       })
       .catch((err) => {
         if (!active) return;
+        clearTimeout(readyFallbackTimer);
+        setAuthReady(true);
         console.warn('Error inicializando listener Firebase:', err);
         setCloudStatus('error');
         setCloudError(formatCloudAuthError(err));
@@ -450,6 +512,7 @@ export function AppShell() {
 
     return () => {
       active = false;
+      clearTimeout(readyFallbackTimer);
       unsubscribeAuth?.();
     };
   }, [hasCloudConfig, cloudConfigVersion, handleCloudSyncNow]);
@@ -695,12 +758,22 @@ export function AppShell() {
     }
   };
 
+  const handleContinueOffline = () => {
+    enterLocalOfflineSession();
+    setLocalOfflineAccepted(true);
+    setCloudError(null);
+  };
+
   const handleCloudSignIn = async () => {
+    setIsAuthBusy(true);
     setCloudError(null);
     setCloudStatus('syncing');
     try {
       const user = await signInWithGoogleCloud();
+      clearLocalOfflineSession();
+      setLocalOfflineAccepted(false);
       setCloudUser(user);
+      cloudUserRef.current = user;
       const profile = await ensureUserProfileInCloud(user);
       setCloudProfile(profile);
       cloudProfileRef.current = profile;
@@ -708,31 +781,114 @@ export function AppShell() {
     } catch (err) {
       const friendly = formatCloudAuthError(err);
       setCloudError(friendly);
-      setCloudStatus('error');
+      setCloudStatus(cloudUserRef.current ? 'error' : 'signed_out');
       throw new Error(friendly);
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleSwitchCloudAccount = async () => {
+    setIsCloudMenuOpen(false);
+    await flushActiveEstimateNow();
+    setIsAuthBusy(true);
+    setCloudError(null);
+    try {
+      const previousUid = cloudUserRef.current?.uid ?? null;
+      const nextUser = await switchGoogleAccountCloud();
+      if (cloudPushTimeoutRef.current) {
+        clearTimeout(cloudPushTimeoutRef.current);
+        cloudPushTimeoutRef.current = null;
+      }
+      clearLocalOfflineSession();
+      setLocalOfflineAccepted(false);
+      setCloudUser(nextUser);
+      cloudUserRef.current = nextUser;
+      if (previousUid && previousUid !== nextUser.uid && typeof localStorage !== 'undefined') {
+        localStorage.removeItem(ACTIVE_ESTIMATE_KEY);
+      }
+      const nextProfile = await ensureUserProfileInCloud(nextUser);
+      setCloudProfile(nextProfile);
+      cloudProfileRef.current = nextProfile;
+      await handleCloudSyncNow(nextProfile);
+    } catch (err) {
+      const friendly = formatCloudAuthError(err);
+      setCloudError(friendly);
+    } finally {
+      setIsAuthBusy(false);
     }
   };
 
   const handleCloudSignOut = async () => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    if (cloudPushTimeoutRef.current) {
+      clearTimeout(cloudPushTimeoutRef.current);
+      cloudPushTimeoutRef.current = null;
+    }
+    if (estimateRef.current) {
+      await estimateRepo.save(estimateRef.current).catch(() => {});
+    }
+
     await signOutCloud();
+    clearLocalOfflineSession();
+    setLocalOfflineAccepted(false);
     setCloudUser(null);
+    cloudUserRef.current = null;
     setCloudProfile(null);
     cloudProfileRef.current = null;
+    setCloudLastSyncedAt(null);
+    setCloudError(null);
     setCloudStatus(getStoredFirebaseConfig() ? 'signed_out' : 'unconfigured');
     setIsCloudMenuOpen(false);
+    setIsEstimatesModalOpen(false);
+    setIsAdminModalOpen(false);
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(ACTIVE_ESTIMATE_KEY);
+    }
+
+    const defaultCo =
+      (defaultInstallerCompanyId
+        ? installerCompanies.find((c) => c.id === defaultInstallerCompanyId)
+        : undefined) ?? installerCompanies[0];
+    setEstimate(createEmptyEstimate(defaultCo));
+    setCurrentStep(1);
     await refreshSavedEstimates();
   };
 
+  const effectiveAuthReady = !hasCloudConfig || authReady;
   const visibleEstimates = filterEstimatesForUser(savedEstimates, cloudProfile);
 
-  if (isLoading || !estimate) {
+  if (isLoading || !estimate || !effectiveAuthReady) {
     return (
       <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center p-6">
         <div className="flex items-center gap-3 text-muted-foreground animate-pulse">
           <Clock className="w-5 h-5 animate-spin" />
-          <span className="text-sm font-medium">Cargando base de datos local de presupuestos...</span>
+          <span className="text-sm font-medium">Cargando RIBAX Presupuestos...</span>
         </div>
       </div>
+    );
+  }
+
+  if (
+    shouldShowAuthGate({
+      hasCloudConfig,
+      authReady: effectiveAuthReady,
+      cloudUser,
+      localOfflineAccepted,
+    })
+  ) {
+    return (
+      <AuthGateScreen
+        hasCloudConfig={hasCloudConfig}
+        isAuthenticating={isAuthBusy}
+        errorMessage={cloudError}
+        onSignInWithGoogle={() => handleCloudSignIn().catch(() => {})}
+        onContinueOffline={handleContinueOffline}
+      />
     );
   }
 
@@ -949,6 +1105,15 @@ export function AppShell() {
                         <span>Configurar Nube / Reglas</span>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      disabled={isAuthBusy}
+                      onClick={() => void handleSwitchCloudAccount()}
+                      className="w-full inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold disabled:opacity-60"
+                    >
+                      <UserCheck className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                      <span>Cambiar cuenta</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleCloudSignOut()}

@@ -75,6 +75,7 @@ import { PlanBlueprintAnalyzerModal } from '../modals/PlanBlueprintAnalyzerModal
 import { CloneUnitsModal } from '../modals/CloneUnitsModal';
 import { MachineryMeansModal } from '../modals/MachineryMeansModal';
 import { CgmpSelectorModal } from '../modals/CgmpSelectorModal';
+import { FloorplanErrorBoundary } from '../common/FloorplanErrorBoundary';
 import { VoiceDictationButton } from '../common/VoiceDictationButton';
 
 const FloorplanSandboxApp = lazy(
@@ -1009,28 +1010,33 @@ export function Step2ScopeWorksheet({
 
       {/* MODO B: EDITOR EMBEBIDO 2D / 3D Y ALZADOS DE REPLANTEO */}
       {activeWorkspaceMode === 'modeB' && (
-        <Suspense
-          fallback={
-            <div className="h-[620px] rounded-xl border border-border bg-card flex flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-              <Box className="w-7 h-7 text-primary animate-pulse" />
-              <span>Cargando Editor 2D / Visor 3D Rayos X y Alzados...</span>
-            </div>
-          }
+        <FloorplanErrorBoundary
+          contextLabel="el Editor 2D/3D (Modo B)"
+          onReset={() => handleSwitchWorkspaceMode('modeB')}
         >
-          <FloorplanSandboxApp
-            embedded
-            initialProject={ensureSyncedFloorplanProject}
-            onProjectChange={handleFloorplanProjectChange}
-            onSyncToEstimate={handleSyncFloorplanToEstimate}
-            onSwitchToModeA={() => handleSwitchWorkspaceMode('modeA')}
-            onProceedToStep3={onNextStep}
-            hasStandaloneDraft={standaloneDraftAvailable}
-            onImportStandaloneDraft={handleImportStandaloneDraft}
-            lastSyncedAt={estimate.floorplanLastSyncedAt}
-            isMaximized={isFloorplanMaximized}
-            onToggleMaximize={() => setIsFloorplanMaximized((prev) => !prev)}
-          />
-        </Suspense>
+          <Suspense
+            fallback={
+              <div className="h-[620px] rounded-xl border border-border bg-card flex flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
+                <Box className="w-7 h-7 text-primary animate-pulse" />
+                <span>Cargando Editor 2D / Visor 3D Rayos X y Alzados...</span>
+              </div>
+            }
+          >
+            <FloorplanSandboxApp
+              embedded
+              initialProject={ensureSyncedFloorplanProject}
+              onProjectChange={handleFloorplanProjectChange}
+              onSyncToEstimate={handleSyncFloorplanToEstimate}
+              onSwitchToModeA={() => handleSwitchWorkspaceMode('modeA')}
+              onProceedToStep3={onNextStep}
+              hasStandaloneDraft={standaloneDraftAvailable}
+              onImportStandaloneDraft={handleImportStandaloneDraft}
+              lastSyncedAt={estimate.floorplanLastSyncedAt}
+              isMaximized={isFloorplanMaximized}
+              onToggleMaximize={() => setIsFloorplanMaximized((prev) => !prev)}
+            />
+          </Suspense>
+        </FloorplanErrorBoundary>
       )}
 
       {activeWorkspaceMode === 'modeA' && (

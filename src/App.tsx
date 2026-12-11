@@ -1,4 +1,5 @@
 import { Suspense, lazy } from 'react';
+import { FloorplanErrorBoundary } from './components/common/FloorplanErrorBoundary';
 import { AppShell } from './components/layout/AppShell';
 
 const FloorplanSandboxApp = lazy(() => import('./features/floorplan-sandbox/FloorplanSandboxApp'));
@@ -12,15 +13,17 @@ function isFloorplanSandboxRoute(): boolean {
 export function App() {
   if (isFloorplanSandboxRoute()) {
     return (
-      <Suspense
-        fallback={
-          <div className="min-h-screen flex items-center justify-center bg-background text-foreground text-sm">
-            Cargando editor paramétrico 2D...
-          </div>
-        }
-      >
-        <FloorplanSandboxApp />
-      </Suspense>
+      <FloorplanErrorBoundary contextLabel="el Editor 2D/3D">
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center bg-background text-foreground text-sm">
+              Cargando editor paramétrico 2D...
+            </div>
+          }
+        >
+          <FloorplanSandboxApp />
+        </Suspense>
+      </FloorplanErrorBoundary>
     );
   }
 

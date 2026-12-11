@@ -1,5 +1,9 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { FloorplanProject } from '../types/floorplan';
+import {
+  needsFloorplanNormalization,
+  normalizeFloorplanProject,
+} from './floorplan-normalizer';
 import { createEmptyFloorplanProject } from './importers';
 
 export const SANDBOX_STORAGE_KEY = 'ribax_floorplan_sandbox_v2';
@@ -52,9 +56,11 @@ export async function loadFloorplanProject(): Promise<FloorplanProject> {
       const db = await getDb();
       const rawIdb = await db.get(IDB_STORE, IDB_RECORD_KEY);
       if (typeof rawIdb === 'string') {
-        const parsed = JSON.parse(rawIdb) as FloorplanProject;
-        if (parsed && Array.isArray(parsed.floors) && parsed.floors.length > 0) {
-          return parsed;
+        const parsed = JSON.parse(rawIdb) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          return needsFloorplanNormalization(parsed)
+            ? normalizeFloorplanProject(parsed)
+            : (parsed as FloorplanProject);
         }
       }
     }
@@ -66,9 +72,11 @@ export async function loadFloorplanProject(): Promise<FloorplanProject> {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(SANDBOX_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as FloorplanProject;
-        if (parsed && Array.isArray(parsed.floors) && parsed.floors.length > 0) {
-          return parsed;
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          return needsFloorplanNormalization(parsed)
+            ? normalizeFloorplanProject(parsed)
+            : (parsed as FloorplanProject);
         }
       }
     }
