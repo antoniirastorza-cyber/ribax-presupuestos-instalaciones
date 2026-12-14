@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
@@ -175,6 +176,17 @@ export function FloorplanCanvas({
   onRegisterSvgElement,
 }: FloorplanCanvasProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const touchPinchRef = useRef<{
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    startViewBox: ViewBoxState;
+  } | null>(null);
+  const touchPanRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startViewBox: ViewBoxState;
+  } | null>(null);
   const [viewBox, setViewBox] = useState<ViewBoxState>(DEFAULT_VIEWBOX);
   const [cursorWorld, setCursorWorld] = useState<Point2D | null>(null);
   const [drag, setDrag] = useState<DragInteraction>(null);
@@ -281,6 +293,111 @@ export function FloorplanCanvas({
     const worldPt = clientToWorld(e.clientX, e.clientY);
     const factor = e.deltaY > 0 ? 1.12 : 0.89;
     zoomBy(factor, worldPt);
+  };
+
+  const handleSvgTouchStart = (e: ReactTouchEvent<SVGSVGElement>) => {
+    if (e.touches.length === 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const startDist = Math.max(
+        10,
+        Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+      );
+      touchPanRef.current = null;
+      setDrag(null);
+      touchPinchRef.current = {
+        startDist,
+        startMidX: (t0.clientX + t1.clientX) / 2,
+        startMidY: (t0.clientY + t1.clientY) / 2,
+        startViewBox: viewBox,
+      };
+      return;
+    }
+
+    if (e.touches.length === 1) {
+      const t0 = e.touches[0];
+      const isBgTarget =
+        e.target === svgRef.current || (e.target as Element).getAttribute('data-bg') === '1';
+      if (toolMode.kind === 'pan' || (toolMode.kind === 'select' && isBgTarget)) {
+        touchPanRef.current = {
+          startClientX: t0.clientX,
+          startClientY: t0.clientY,
+          startViewBox: viewBox,
+        };
+      }
+    }
+  };
+
+  const handleSvgTouchMove = (e: ReactTouchEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    if (e.touches.length === 2 && touchPinchRef.current) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const currentDist = Math.max(
+        10,
+        Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+      );
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+      const { startDist, startMidX, startMidY, startViewBox } = touchPinchRef.current;
+
+      const factor = startDist / currentDist;
+      const nextWidth = Math.max(150, Math.min(8000, startViewBox.width * factor));
+      const nextHeight = Math.max(
+        120,
+        Math.min(6000, nextWidth * (startViewBox.height / startViewBox.width))
+      );
+
+      const startScale = Math.max(
+        startViewBox.width / rect.width,
+        startViewBox.height / rect.height
+      );
+      const startOffsetX = (rect.width - startViewBox.width / startScale) / 2;
+      const startOffsetY = (rect.height - startViewBox.height / startScale) / 2;
+      const anchorWorldX = startViewBox.x + (startMidX - rect.left - startOffsetX) * startScale;
+      const anchorWorldY = startViewBox.y + (startMidY - rect.top - startOffsetY) * startScale;
+
+      const nextScale = Math.max(nextWidth / rect.width, nextHeight / rect.height);
+      const nextOffsetX = (rect.width - nextWidth / nextScale) / 2;
+      const nextOffsetY = (rect.height - nextHeight / nextScale) / 2;
+
+      setViewBox({
+        x: roundCm(anchorWorldX - (midX - rect.left - nextOffsetX) * nextScale),
+        y: roundCm(anchorWorldY - (midY - rect.top - nextOffsetY) * nextScale),
+        width: roundCm(nextWidth),
+        height: roundCm(nextHeight),
+      });
+      return;
+    }
+
+    if (e.touches.length === 1 && touchPanRef.current) {
+      const t0 = e.touches[0];
+      const { startClientX, startClientY, startViewBox } = touchPanRef.current;
+      const scale = Math.max(
+        startViewBox.width / rect.width,
+        startViewBox.height / rect.height
+      );
+      const dxWorld = (t0.clientX - startClientX) * scale;
+      const dyWorld = (t0.clientY - startClientY) * scale;
+      setViewBox({
+        ...startViewBox,
+        x: roundCm(startViewBox.x - dxWorld),
+        y: roundCm(startViewBox.y - dyWorld),
+      });
+    }
+  };
+
+  const handleSvgTouchEnd = (e: ReactTouchEvent<SVGSVGElement>) => {
+    if (e.touches.length < 2) {
+      touchPinchRef.current = null;
+    }
+    if (e.touches.length === 0) {
+      touchPanRef.current = null;
+    }
   };
 
   const finishFreePolygon = useCallback(
@@ -741,11 +858,16 @@ export function FloorplanCanvas({
         }}
         viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`}
         onWheel={handleWheel}
+        onTouchStart={handleSvgTouchStart}
+        onTouchMove={handleSvgTouchMove}
+        onTouchEnd={handleSvgTouchEnd}
+        onTouchCancel={handleSvgTouchEnd}
         onMouseDown={handleSvgMouseDown}
         onMouseMove={handleSvgMouseMove}
         onMouseUp={handleSvgMouseUp}
         onMouseLeave={handleSvgMouseUp}
-        className={`w-full h-full block ${
+        style={{ touchAction: 'none' }}
+        className={`w-full h-full block touch-none ${
           toolMode.kind === 'pan' || drag?.kind === 'pan'
             ? 'cursor-grab active:cursor-grabbing'
             : toolMode.kind === 'select'
@@ -1659,6 +1781,41 @@ export function FloorplanCanvas({
           </g>
         )}
       </svg>
+
+      {/* ── CONTROLES TÁCTILES VISIBLES DE ZOOM Y CENTRADO SOBRE EL LIENZO 2D ── */}
+      <div
+        className="absolute bottom-3 right-3 z-20 flex items-center gap-1 rounded-xl border border-border bg-card/95 backdrop-blur p-1 shadow-md"
+        aria-label="Controles táctiles de zoom y centrado"
+      >
+        <button
+          type="button"
+          onClick={() => zoomBy(0.82)}
+          title="Ampliar plano"
+          aria-label="Ampliar plano"
+          className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-muted active:bg-muted text-foreground font-bold text-lg touch-manipulation"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          onClick={() => zoomBy(1.22)}
+          title="Reducir plano"
+          aria-label="Reducir plano"
+          className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-muted active:bg-muted text-foreground font-bold text-lg touch-manipulation"
+        >
+          −
+        </button>
+        <button
+          type="button"
+          onClick={fitToContent}
+          title="Ajustar y centrar plano"
+          aria-label="Ajustar y centrar plano"
+          className="h-10 px-3 flex items-center gap-1.5 rounded-lg bg-primary/10 hover:bg-primary/20 active:bg-primary/20 text-primary text-xs font-semibold touch-manipulation"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+          <span>Centrar</span>
+        </button>
+      </div>
       </div>
 
       {/* ── BARRA INFERIOR INTEGRADA: ZOOM + COORDENADAS (NUNCA SE SOLAPA) ── */}

@@ -15,6 +15,7 @@ import {
   Settings,
   UserCheck,
   Users,
+  ChevronDown,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle';
 import { Stepper } from './Stepper';
@@ -190,6 +191,7 @@ export function AppShell() {
   const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [isCloudMenuOpen, setIsCloudMenuOpen] = useState(false);
+  const [isMobileMoreMenuOpen, setIsMobileMoreMenuOpen] = useState(false);
   const [authReady, setAuthReady] = useState<boolean>(
     () => !getStoredFirebaseConfig()
   );
@@ -231,6 +233,7 @@ export function AppShell() {
     setAdminInitialTab(tab);
     setIsAdminModalOpen(true);
     setIsCloudMenuOpen(false);
+    setIsMobileMoreMenuOpen(false);
   }, []);
 
   const scheduleCloudEstimatePush = useCallback((est: Estimate) => {
@@ -896,20 +899,21 @@ export function AppShell() {
     <div className="min-h-screen bg-background text-foreground flex flex-col">
       {/* CABECERA CORPORATIVA */}
       <header className="sticky top-0 z-30 bg-card/95 backdrop-blur-xs border-b border-border shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-1.5 sm:gap-4">
           {/* Logo y Marca */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-primary text-primary-foreground flex items-center justify-center font-bold text-lg shadow-xs shrink-0">
-              <Wrench className="w-5 h-5" />
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-primary text-primary-foreground flex items-center justify-center font-bold text-lg shadow-xs shrink-0">
+              <Wrench className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-extrabold tracking-tight text-base sm:text-lg">RIBAX</span>
-                <span className="text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary font-semibold border border-primary/20 whitespace-nowrap">
-                  Presupuestos V2
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <span className="font-extrabold tracking-tight text-sm sm:text-lg">RIBAX</span>
+                <span className="text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full bg-primary/10 text-primary font-semibold border border-primary/20 whitespace-nowrap shrink-0">
+                  <span className="md:hidden">V2</span>
+                  <span className="hidden md:inline">Presupuestos V2</span>
                 </span>
               </div>
-              <p className="text-[11px] text-muted-foreground hidden lg:block truncate">
+              <p className="text-[11px] text-muted-foreground hidden md:block truncate">
                 Electricidad • Fontanería • Climatización RITE / REBT / CTE
               </p>
             </div>
@@ -992,7 +996,10 @@ export function AppShell() {
               ) : (
                 <button
                   type="button"
-                  onClick={() => setIsCloudMenuOpen((v) => !v)}
+                  onClick={() => {
+                    setIsMobileMoreMenuOpen(false);
+                    setIsCloudMenuOpen((v) => !v);
+                  }}
                   className={cn(
                     'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors shadow-xs',
                     cloudStatus === 'synced'
@@ -1127,28 +1134,73 @@ export function AppShell() {
               )}
             </div>
 
-            {/* Botón Admin Panel con PIN */}
+            {/* Botón Admin Panel con PIN (visible inline en >=768px) */}
             <button
               type="button"
               onClick={() => openAdminAtTab('companies')}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
+              className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
               title="Panel de Administración: Empresas, Catálogo, IA, Nube y Condiciones Legales"
             >
               {isAdminUnlocked ? (
                 <>
                   <Unlock className="w-3.5 h-3.5 text-emerald-500" />
-                  <span className="hidden sm:inline text-emerald-600 dark:text-emerald-400">Admin</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">Admin</span>
                 </>
               ) : (
                 <>
                   <Lock className="w-3.5 h-3.5 text-muted-foreground" />
-                  <span className="hidden sm:inline">Admin</span>
+                  <span>Admin</span>
                 </>
               )}
             </button>
 
-            {/* Conmutador de Modo Claro / Oscuro */}
-            <ThemeToggle />
+            {/* Conmutador de Modo Claro / Oscuro (visible inline en >=768px) */}
+            <div className="hidden md:block">
+              <ThemeToggle />
+            </div>
+
+            {/* Menú compacto "Más ▾" en móvil (<768px) para Admin y Tema */}
+            <div className="relative md:hidden">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCloudMenuOpen(false);
+                  setIsMobileMoreMenuOpen((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring shadow-xs"
+                aria-expanded={isMobileMoreMenuOpen}
+                aria-label="Más opciones"
+              >
+                <span>Más</span>
+                <ChevronDown className="w-3.5 h-3.5 text-muted-foreground" />
+              </button>
+
+              {isMobileMoreMenuOpen && (
+                <div className="absolute right-0 mt-2 w-48 rounded-xl border border-border bg-card shadow-xl p-2 space-y-1.5 z-40">
+                  <button
+                    type="button"
+                    onClick={() => openAdminAtTab('companies')}
+                    className="w-full inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-background hover:bg-muted text-foreground text-xs font-semibold transition-colors"
+                  >
+                    {isAdminUnlocked ? (
+                      <>
+                        <Unlock className="w-3.5 h-3.5 text-emerald-500" />
+                        <span className="text-emerald-600 dark:text-emerald-400">Admin</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5 text-muted-foreground" />
+                        <span>Admin</span>
+                      </>
+                    )}
+                  </button>
+                  <ThemeToggle
+                    label="Tema"
+                    className="w-full justify-start bg-background py-2"
+                  />
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
