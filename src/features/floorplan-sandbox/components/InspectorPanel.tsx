@@ -5,6 +5,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react';
 import { NumericInput } from '../../../components/ui/SmartInputs';
 import type {
@@ -76,6 +77,8 @@ interface InspectorPanelProps {
   onStartCalibrateImage: () => void;
   onDeleteSelection: () => void;
   onSelectRoom: (roomId: string) => void;
+  onClose?: () => void;
+  className?: string;
 }
 
 export function InspectorPanel({
@@ -104,6 +107,8 @@ export function InspectorPanel({
   onStartCalibrateImage,
   onDeleteSelection,
   onSelectRoom,
+  onClose,
+  className,
 }: InspectorPanelProps) {
   const selectedRoom =
     selection?.kind === 'room' ? rooms.find((r) => r.id === selection.id) : undefined;
@@ -126,52 +131,70 @@ export function InspectorPanel({
       : null;
 
   return (
-    <aside className="w-80 shrink-0 border-l border-border bg-card flex flex-col h-full overflow-hidden">
+    <aside
+      className={
+        className ??
+        'w-80 shrink-0 border-l border-border bg-card flex flex-col h-full overflow-hidden'
+      }
+    >
       {/* Selector superior de pestañas */}
-      <div className="grid grid-cols-2 border-b border-border bg-muted/30 p-1 gap-1 shrink-0">
-        <button
-          type="button"
-          onClick={() => onChangeTab('properties')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded text-xs font-medium transition-colors ${
-            activeTab === 'properties'
-              ? 'bg-background text-foreground shadow-sm border border-border'
-              : 'text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          Propiedades
-        </button>
-        <button
-          type="button"
-          onClick={() => onChangeTab('normativa')}
-          className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded text-xs font-medium transition-colors ${
-            activeTab === 'normativa'
-              ? 'bg-background text-foreground shadow-sm border border-border'
-              : 'text-muted-foreground hover:text-foreground'
-          }`}
-        >
-          <ShieldAlert
-            className={`w-3.5 h-3.5 ${
-              criticalCount > 0
-                ? 'text-destructive'
-                : alerts.length > 0
-                  ? 'text-amber-500'
-                  : 'text-emerald-600'
+      <div className="flex items-center border-b border-border bg-muted/30 p-1 gap-1 shrink-0">
+        <div className="grid grid-cols-2 flex-1 gap-1">
+          <button
+            type="button"
+            onClick={() => onChangeTab('properties')}
+            className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded text-xs font-medium transition-colors ${
+              activeTab === 'properties'
+                ? 'bg-background text-foreground shadow-sm border border-border'
+                : 'text-muted-foreground hover:text-foreground'
             }`}
-          />
-          <span>Normativa</span>
-          {alerts.length > 0 && (
-            <span
-              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Propiedades
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeTab('normativa')}
+            className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded text-xs font-medium transition-colors ${
+              activeTab === 'normativa'
+                ? 'bg-background text-foreground shadow-sm border border-border'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <ShieldAlert
+              className={`w-3.5 h-3.5 ${
                 criticalCount > 0
-                  ? 'bg-destructive text-destructive-foreground'
-                  : 'bg-amber-500 text-white'
+                  ? 'text-destructive'
+                  : alerts.length > 0
+                    ? 'text-amber-500'
+                    : 'text-emerald-600'
               }`}
-            >
-              {alerts.length}
-            </span>
-          )}
-        </button>
+            />
+            <span>Normativa</span>
+            {alerts.length > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold ${
+                  criticalCount > 0
+                    ? 'bg-destructive text-destructive-foreground'
+                    : 'bg-amber-500 text-white'
+                }`}
+              >
+                {alerts.length}
+              </span>
+            )}
+          </button>
+        </div>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Cerrar panel de propiedades"
+            title="Minimizar / Cerrar panel"
+            className="shrink-0 p-1.5 rounded-lg hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-4">

@@ -31,7 +31,13 @@ import type {
   Room2D,
 } from '../types/floorplan';
 import type { RoutingEngineResult } from '../lib/routing-engine';
-import { build3DSceneData, type Point3D } from '../lib/scene3d-builder';
+import {
+  build3DSceneData,
+  computeCameraFraming,
+  resolveWebGLRenderOptions,
+  type CameraPresetKind,
+  type Point3D,
+} from '../lib/scene3d-builder';
 
 interface Floorplan3DViewProps {
   floor: FloorLevel;
@@ -132,7 +138,10 @@ export default function Floorplan3DView({
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
 
   const [webglOk] = useState<boolean>(() => isWebGLAvailable());
+  const [contextLost, setContextLost] = useState<boolean>(false);
+  const [resetNonce, setResetNonce] = useState<number>(0);
   const [wallOpacity, setWallOpacity] = useState<number>(0.35);
+  const [cameraMode, setCameraMode] = useState<CameraPresetKind>('iso');
   const [lidarFileName, setLidarFileName] = useState<string | null>(null);
   const [lidarError, setLidarError] = useState<string | null>(null);
   const [meshTransform, setMeshTransform] =
@@ -151,27 +160,43 @@ export default function Floorplan3DView({
   );
 
   const setCameraPreset = useCallback(
-    (preset: 'iso' | 'top' | 'front') => {
+    (preset: CameraPresetKind, useRealBoundingBox = false) => {
       const camera = cameraRef.current;
       const controls = controlsRef.current;
       if (!camera || !controls) return;
 
-      const { boundsCenter, maxSpanM } = sceneData;
-      const dist = Math.max(5.5, maxSpanM * 1.25);
-      controls.target.set(boundsCenter.x, 1.0, boundsCenter.z);
+      let center: { x: number; y?: number; z: number } = {
+        x: sceneData.boundsCenter.x,
+        y: 1.0,
+        z: sceneData.boundsCenter.z,
+      };
+      let maxSpanM = sceneData.maxSpanM;
 
-      if (preset === 'iso') {
-        camera.position.set(
-          boundsCenter.x + dist * 0.72,
-          dist * 0.68,
-          boundsCenter.z + dist * 0.72
-        );
-      } else if (preset === 'top') {
-        camera.position.set(boundsCenter.x, dist * 1.35, boundsCenter.z + 0.01);
-      } else {
-        camera.position.set(boundsCenter.x, 1.8, boundsCenter.z + dist * 1.05);
+      if (
+        useRealBoundingBox &&
+        parametricGroupRef.current &&
+        parametricGroupRef.current.children.length > 0
+      ) {
+        const box = new THREE.Box3().setFromObject(parametricGroupRef.current);
+        if (!box.isEmpty()) {
+          const boxCenter = new THREE.Vector3();
+          const boxSize = new THREE.Vector3();
+          box.getCenter(boxCenter);
+          box.getSize(boxSize);
+          center = {
+            x: boxCenter.x,
+            y: Math.max(0.8, boxCenter.y),
+            z: boxCenter.z,
+          };
+          maxSpanM = Math.max(2, boxSize.x, boxSize.z, boxSize.y);
+        }
       }
+
+      const pose = computeCameraFraming({ center, maxSpanM, preset });
+      controls.target.set(pose.target.x, pose.target.y, pose.target.z);
+      camera.position.set(pose.position.x, pose.position.y, pose.position.z);
       controls.update();
+      setCameraMode(preset);
     },
     [sceneData]
   );
@@ -182,16 +207,28 @@ export default function Floorplan3DView({
     const container = containerRef.current;
     if (!container) return;
 
-    const width = Math.max(320, container.clientWidth);
+    const width = Math.max(300, container.clientWidth);
     const height = Math.max(240, container.clientHeight);
+    const isTouchDevice =
+      typeof window !== 'undefined' &&
+      ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+    const renderOpts = resolveWebGLRenderOptions({
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : width,
+      isTouchDevice,
+      devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+    });
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
       preserveDrawingBuffer: true,
+      powerPreference: renderOpts.powerPreference,
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(renderOpts.pixelRatio);
     renderer.setSize(width, height);
+    renderer.shadowMap.enabled = renderOpts.enableShadows;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.domElement.style.touchAction = 'none';
+    renderer.domElement.style.display = 'block';
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
     onRegisterCanvasElement?.(renderer.domElement);
@@ -210,6 +247,10 @@ export default function Floorplan3DView({
     controls.minDistance = 1.5;
     controls.maxDistance = 65;
     controls.maxPolarAngle = Math.PI * 0.49;
+    controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     controls.target.set(3, 1, 3);
     controls.update();
     controlsRef.current = controls;
@@ -239,18 +280,45 @@ export default function Floorplan3DView({
     };
     animate();
 
+    const syncRendererSize = (w: number, h: number) => {
+      const safeW = Math.max(100, w);
+      const safeH = Math.max(100, h);
+      camera.aspect = safeW / safeH;
+      camera.updateProjectionMatrix();
+      renderer.setSize(safeW, safeH);
+    };
+
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const w = Math.max(100, entry.contentRect.width);
-      const h = Math.max(100, entry.contentRect.height);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      syncRendererSize(entry.contentRect.width, entry.contentRect.height);
     });
     resizeObserver.observe(container);
 
+    let orientationTimer: number | undefined;
+    const handleOrientationChange = () => {
+      syncRendererSize(container.clientWidth, container.clientHeight);
+      if (orientationTimer !== undefined) {
+        window.clearTimeout(orientationTimer);
+      }
+      orientationTimer = window.setTimeout(() => {
+        syncRendererSize(container.clientWidth, container.clientHeight);
+      }, 150);
+    };
+    window.addEventListener('orientationchange', handleOrientationChange);
+
     const domEl = renderer.domElement;
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      setContextLost(true);
+    };
+    const handleContextRestored = () => {
+      setContextLost(false);
+      syncRendererSize(container.clientWidth, container.clientHeight);
+    };
+    domEl.addEventListener('webglcontextlost', handleContextLost);
+    domEl.addEventListener('webglcontextrestored', handleContextRestored);
+
     const handlePointerDown = (e: PointerEvent) => {
       pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
     };
@@ -285,7 +353,13 @@ export default function Floorplan3DView({
 
     return () => {
       window.cancelAnimationFrame(animId);
+      if (orientationTimer !== undefined) {
+        window.clearTimeout(orientationTimer);
+      }
       resizeObserver.disconnect();
+      window.removeEventListener('orientationchange', handleOrientationChange);
+      domEl.removeEventListener('webglcontextlost', handleContextLost);
+      domEl.removeEventListener('webglcontextrestored', handleContextRestored);
       domEl.removeEventListener('pointerdown', handlePointerDown);
       domEl.removeEventListener('pointerup', handlePointerUp);
       onRegisterCanvasElement?.(null);
@@ -310,7 +384,7 @@ export default function Floorplan3DView({
       parametricGroupRef.current = null;
       lidarGroupRef.current = null;
     };
-  }, [onRegisterCanvasElement, onSelect, webglOk]);
+  }, [onRegisterCanvasElement, onSelect, resetNonce, webglOk]);
 
   // Reconstrucción de geometría paramétrica y rutas 3D
   useEffect(() => {
@@ -658,7 +732,7 @@ export default function Floorplan3DView({
 
   if (!webglOk) {
     return (
-      <div className="flex-1 h-full flex items-center justify-center bg-background p-6">
+      <div className="flex-1 w-full h-full min-h-[56dvh] md:min-h-[460px] flex items-center justify-center bg-background p-6">
         <div className="max-w-md rounded-xl border border-border bg-card p-6 text-center space-y-2">
           <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" />
           <h3 className="text-sm font-semibold text-foreground">
@@ -672,8 +746,11 @@ export default function Floorplan3DView({
     );
   }
 
+  const isXRay = wallOpacity < 0.6;
+  const isTopView = cameraMode === 'top';
+
   return (
-    <div className="relative flex-1 h-full overflow-hidden bg-slate-100 dark:bg-slate-900">
+    <div className="relative flex-1 w-full h-full min-h-[56dvh] md:min-h-[460px] overflow-hidden bg-slate-100 dark:bg-slate-900">
       <input
         ref={meshInputRef}
         type="file"
@@ -682,10 +759,10 @@ export default function Floorplan3DView({
         className="hidden"
       />
 
-      {/* ── CONTROLES SUPERIORES 3D: RAYOS X + CÁMARAS ── */}
-      <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 bg-card/95 backdrop-blur border border-border rounded-lg p-1.5 shadow-sm text-xs">
-          <span className="flex items-center gap-1 px-1.5 font-semibold text-foreground">
+      {/* ── CONTROLES SUPERIORES 3D (CINTA DESLIZABLE EN MÓVIL) ── */}
+      <div className="absolute top-3 left-3 right-3 z-20 flex flex-nowrap md:flex-wrap items-center justify-between gap-2 overflow-x-auto overscroll-x-contain touch-pan-x pointer-events-auto md:pointer-events-none">
+        <div className="pointer-events-auto shrink-0 flex flex-nowrap items-center gap-1.5 bg-card/95 backdrop-blur border border-border rounded-lg p-1.5 shadow-sm text-xs">
+          <span className="shrink-0 flex items-center gap-1 px-1.5 font-semibold text-foreground">
             <Eye className="w-3.5 h-3.5 text-primary" />
             Rayos X:
           </span>
@@ -700,7 +777,7 @@ export default function Floorplan3DView({
               key={p.label}
               type="button"
               onClick={() => setWallOpacity(p.val)}
-              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+              className={`shrink-0 px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
                 Math.abs(wallOpacity - p.val) < 0.03
                   ? 'bg-primary text-primary-foreground'
                   : 'text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -715,56 +792,119 @@ export default function Floorplan3DView({
             max={100}
             value={Math.round(wallOpacity * 100)}
             onChange={(e) => setWallOpacity(Number(e.target.value) / 100)}
-            className="w-20 ml-1"
+            className="w-20 ml-1 shrink-0"
             title="Opacidad personalizada de tabiques"
           />
         </div>
 
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-card/95 backdrop-blur border border-border rounded-lg p-1 shadow-sm text-xs">
+        <div className="pointer-events-auto shrink-0 flex flex-nowrap items-center gap-1 bg-card/95 backdrop-blur border border-border rounded-lg p-1 shadow-sm text-xs">
           <button
             type="button"
-            onClick={() => setCameraPreset('iso')}
-            className="flex items-center gap-1 px-2 py-1 rounded hover:bg-muted text-foreground"
+            onClick={() => setCameraPreset('iso', true)}
+            className="shrink-0 flex items-center gap-1 px-2 py-1 rounded hover:bg-muted text-foreground"
           >
             <Box className="w-3.5 h-3.5 text-primary" />
             Isométrica
           </button>
           <button
             type="button"
-            onClick={() => setCameraPreset('top')}
-            className="flex items-center gap-1 px-2 py-1 rounded hover:bg-muted text-foreground"
+            onClick={() => setCameraPreset('top', true)}
+            className="shrink-0 flex items-center gap-1 px-2 py-1 rounded hover:bg-muted text-foreground"
           >
             <Compass className="w-3.5 h-3.5 text-primary" />
             Planta 3D
           </button>
           <button
             type="button"
-            onClick={() => setCameraPreset('front')}
-            className="px-2 py-1 rounded hover:bg-muted text-foreground"
+            onClick={() => setCameraPreset('front', true)}
+            className="shrink-0 px-2 py-1 rounded hover:bg-muted text-foreground"
           >
             Alzado
           </button>
           <button
             type="button"
-            onClick={() => setCameraPreset('iso')}
+            onClick={() => setCameraPreset('iso', true)}
             title="Centrar vista"
-            className="p-1 rounded hover:bg-muted text-foreground"
+            className="shrink-0 p-1 rounded hover:bg-muted text-foreground"
           >
             <Focus className="w-3.5 h-3.5" />
           </button>
 
-          <div className="h-4 w-px bg-border mx-0.5" />
+          <div className="h-4 w-px bg-border mx-0.5 shrink-0" />
 
           <button
             type="button"
             onClick={() => meshInputRef.current?.click()}
-            className="flex items-center gap-1 px-2 py-1 rounded bg-primary/10 text-primary hover:bg-primary/15 font-medium"
+            className="shrink-0 flex items-center gap-1 px-2 py-1 rounded bg-primary/10 text-primary hover:bg-primary/15 font-medium"
           >
             <Upload className="w-3.5 h-3.5" />
             Malla 3D (.glb/.gltf)
           </button>
         </div>
       </div>
+
+      {/* ── BARRA FLOTANTE TÁCTIL RÁPIDA 3D ── */}
+      <div className="absolute bottom-3 left-3 right-3 sm:right-auto z-20 flex flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain touch-pan-x">
+        <div className="shrink-0 flex flex-nowrap items-center gap-1 bg-card/95 backdrop-blur border border-border rounded-xl p-1 shadow-md text-xs">
+          <button
+            type="button"
+            onClick={() => setCameraPreset(cameraMode, true)}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary font-semibold transition-colors"
+          >
+            <Focus className="w-3.5 h-3.5" />
+            <span>Centrar cámara</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWallOpacity(isXRay ? 0.9 : 0.35)}
+            className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg font-medium transition-colors ${
+              isXRay
+                ? 'bg-primary text-primary-foreground'
+                : 'hover:bg-muted text-foreground'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>{isXRay ? 'Rayos X' : 'Sólido'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCameraPreset(isTopView ? 'iso' : 'top', true)}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-muted text-foreground font-medium transition-colors"
+          >
+            <Compass className="w-3.5 h-3.5 text-primary" />
+            <span>{isTopView ? 'Perspectiva' : 'Vista cenital'}</span>
+          </button>
+        </div>
+
+        <div className="hidden lg:block shrink-0 px-2.5 py-1 rounded-lg bg-card/85 backdrop-blur border border-border text-[11px] text-muted-foreground pointer-events-none">
+          1 dedo / Arrastrar: rotar · 2 dedos / Rueda: zoom y pan · Clic elemento: seleccionar
+        </div>
+      </div>
+
+      {contextLost && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/85 backdrop-blur-sm p-6">
+          <div className="max-w-sm rounded-xl border border-border bg-card p-5 text-center shadow-xl space-y-3">
+            <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" />
+            <h3 className="text-sm font-semibold text-foreground">
+              Contexto gráfico 3D suspendido
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              El sistema operativo liberó temporalmente la memoria GPU en segundo plano. Pulsa para restaurar el visor 3D.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setContextLost(false);
+                setResetNonce((n) => n + 1);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition-opacity"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>Reiniciar vista 3D</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {lidarError && (
         <div className="absolute top-16 left-3 z-20 px-3 py-1.5 rounded-lg bg-destructive text-destructive-foreground text-xs shadow">
@@ -886,12 +1026,10 @@ export default function Floorplan3DView({
         </div>
       )}
 
-      {/* Ayuda inferior izquierda */}
-      <div className="absolute bottom-3 left-3 z-10 px-2.5 py-1 rounded-lg bg-card/85 backdrop-blur border border-border text-[11px] text-muted-foreground pointer-events-none">
-        Arrastrar: rotar · Rueda: zoom · Clic derecho: pan · Clic elemento: seleccionar
-      </div>
-
-      <div ref={containerRef} className="w-full h-full" />
+      <div
+        ref={containerRef}
+        className="w-full h-full min-h-[56dvh] md:min-h-[460px]"
+      />
     </div>
   );
 }

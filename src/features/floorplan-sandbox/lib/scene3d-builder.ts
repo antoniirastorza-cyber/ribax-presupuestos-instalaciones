@@ -645,3 +645,92 @@ export function build3DSceneData(
     wetZones3D,
   };
 }
+
+export interface WebGLRenderOptions {
+  isMobileOrTouch: boolean;
+  pixelRatio: number;
+  powerPreference: 'default' | 'high-performance';
+  enableShadows: boolean;
+}
+
+/**
+ * Calcula opciones seguras de rendimiento WebGL según tamaño de pantalla y capacidad táctil.
+ * En móvil (<768px) o dispositivos táctiles limita pixelRatio a 1.5, usa powerPreference 'default'
+ * y desactiva shadowMap en <768px para evitar bloqueos de memoria gráfica en iOS Safari / Android Chrome.
+ */
+export function resolveWebGLRenderOptions(params: {
+  viewportWidth: number;
+  isTouchDevice: boolean;
+  devicePixelRatio?: number;
+}): WebGLRenderOptions {
+  const isMobileWidth = params.viewportWidth < 768;
+  const isMobileOrTouch = isMobileWidth || params.isTouchDevice;
+  const rawDpr =
+    typeof params.devicePixelRatio === 'number' &&
+    Number.isFinite(params.devicePixelRatio) &&
+    params.devicePixelRatio > 0
+      ? params.devicePixelRatio
+      : 1;
+
+  return {
+    isMobileOrTouch,
+    pixelRatio: Math.min(rawDpr, isMobileOrTouch ? 1.5 : 2),
+    powerPreference: isMobileOrTouch ? 'default' : 'high-performance',
+    enableShadows: !isMobileWidth,
+  };
+}
+
+export type CameraPresetKind = 'iso' | 'top' | 'front';
+
+export interface CameraFramingPose {
+  position: Point3D;
+  target: Point3D;
+}
+
+/**
+ * Calcula posición y objetivo de cámara 3D para encuadrar automáticamente el volumen completo.
+ */
+export function computeCameraFraming(params: {
+  center: { x: number; y?: number; z: number };
+  maxSpanM: number;
+  preset: CameraPresetKind;
+}): CameraFramingPose {
+  const safeSpan = Math.max(2, Number.isFinite(params.maxSpanM) ? params.maxSpanM : 8);
+  const dist = Math.max(5.5, safeSpan * 1.25);
+  const target: Point3D = {
+    x: params.center.x,
+    y: params.center.y ?? 1.0,
+    z: params.center.z,
+  };
+
+  if (params.preset === 'top') {
+    return {
+      position: {
+        x: params.center.x,
+        y: dist * 1.35,
+        z: params.center.z + 0.01,
+      },
+      target,
+    };
+  }
+
+  if (params.preset === 'front') {
+    return {
+      position: {
+        x: params.center.x,
+        y: Math.max(1.8, target.y + 0.8),
+        z: params.center.z + dist * 1.05,
+      },
+      target,
+    };
+  }
+
+  return {
+    position: {
+      x: params.center.x + dist * 0.72,
+      y: dist * 0.68,
+      z: params.center.z + dist * 0.72,
+    },
+    target,
+  };
+}

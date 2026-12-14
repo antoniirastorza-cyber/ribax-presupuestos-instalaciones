@@ -762,19 +762,41 @@ export function Step2ScopeWorksheet({
   };
 
   return (
-    <div className="max-w-7xl mx-auto py-8 px-4 sm:px-6 space-y-8">
+    <div
+      className={
+        activeWorkspaceMode === 'modeB'
+          ? 'max-w-7xl mx-auto py-3 sm:py-4 px-3 sm:px-6 space-y-3 sm:space-y-4'
+          : 'max-w-7xl mx-auto py-8 px-4 sm:px-6 space-y-8'
+      }
+    >
       {/* Barra de Acciones Superior (2 niveles responsive sin desbordamiento) */}
-      <div className="bg-card text-card-foreground border border-border rounded-xl p-5 shadow-xs flex flex-col gap-4 overflow-hidden">
+      <div
+        className={`bg-card text-card-foreground border border-border rounded-xl shadow-xs flex flex-col ${
+          activeWorkspaceMode === 'modeB' ? 'p-3 sm:p-4 gap-2.5' : 'p-5 gap-4'
+        }`}
+      >
         {/* Nivel 1: Título + Acciones principales */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <Layers className="w-5 h-5 text-primary shrink-0" />
-              <h1 className="text-lg sm:text-xl font-bold">
+              <h1
+                className={
+                  activeWorkspaceMode === 'modeB'
+                    ? 'text-base sm:text-lg font-bold truncate'
+                    : 'text-lg sm:text-xl font-bold'
+                }
+              >
                 Paso 2: Mediciones y Capítulos (FIEBDC-3)
               </h1>
             </div>
-            <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
+            <p
+              className={
+                activeWorkspaceMode === 'modeB'
+                  ? 'hidden xl:block text-xs sm:text-sm text-muted-foreground mt-0.5'
+                  : 'text-xs sm:text-sm text-muted-foreground mt-0.5'
+              }
+            >
               Estructura por capítulos o estancias, inserta kits paramétricos, importa mediciones o analiza planos con Gemini.
             </p>
           </div>
@@ -813,7 +835,9 @@ export function Step2ScopeWorksheet({
             <button
               type="button"
               onClick={onNextStep}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs sm:text-sm font-semibold hover:opacity-90 transition-opacity shadow-xs"
+              className={`inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground text-xs sm:text-sm font-semibold hover:opacity-90 transition-opacity shadow-xs ${
+                activeWorkspaceMode === 'modeB' ? 'px-3 py-1.5' : 'px-4 py-2'
+              }`}
             >
               <span>Siguiente: Márgenes</span>
               <ArrowRight className="w-4 h-4" />
@@ -822,12 +846,16 @@ export function Step2ScopeWorksheet({
         </div>
 
         {/* Selector de Modo de Medición (Modo A vs Modo B 2D/3D) + Modalidad Obra/Solo MO */}
-        <div className="pt-3 border-t border-border/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 min-w-0">
-          <div className="inline-flex flex-wrap p-1 rounded-xl bg-muted/50 border border-border gap-1 max-w-full">
+        <div
+          className={`${
+            activeWorkspaceMode === 'modeB' ? 'pt-2.5' : 'pt-3'
+          } border-t border-border/70 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 min-w-0`}
+        >
+          <div className="flex flex-nowrap items-center overflow-x-auto overscroll-x-contain touch-pan-x p-1 rounded-xl bg-muted/50 border border-border gap-1 max-w-full">
             <button
               type="button"
               onClick={() => handleSwitchWorkspaceMode('modeA')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 activeWorkspaceMode === 'modeA'
                   ? 'bg-card text-foreground shadow-xs border border-border'
                   : 'text-muted-foreground hover:text-foreground'
@@ -839,7 +867,7 @@ export function Step2ScopeWorksheet({
             <button
               type="button"
               onClick={() => handleSwitchWorkspaceMode('modeB')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 activeWorkspaceMode === 'modeB'
                   ? 'bg-primary text-primary-foreground shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -861,16 +889,16 @@ export function Step2ScopeWorksheet({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-nowrap md:flex-wrap items-center overflow-x-auto overscroll-x-contain touch-pan-x gap-2.5 max-w-full">
             {/* Conmutador Completo (Mat. + MO) vs Solo Mano de Obra */}
             <div
-              className="inline-flex p-1 rounded-xl bg-muted/50 border border-border gap-1"
+              className="shrink-0 inline-flex p-1 rounded-xl bg-muted/50 border border-border gap-1"
               title="Conmuta automáticamente entre precios de material + €/h Obra y 0 € materiales + €/h Solo Mano de Obra"
             >
               <button
                 type="button"
                 onClick={() => handleToggleBudgetLaborOnly(false)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
                   !estimate.financials.laborOnlyMode
                     ? 'bg-card text-foreground shadow-xs border border-border'
                     : 'text-muted-foreground hover:text-foreground'
@@ -881,7 +909,7 @@ export function Step2ScopeWorksheet({
               <button
                 type="button"
                 onClick={() => handleToggleBudgetLaborOnly(true)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
                   estimate.financials.laborOnlyMode
                     ? 'bg-sky-600 text-white shadow-xs'
                     : 'text-muted-foreground hover:text-foreground'
@@ -892,7 +920,7 @@ export function Step2ScopeWorksheet({
             </div>
 
             {estimate.floorplanLastSyncedAt && (
-              <span className="text-[11px] text-muted-foreground">
+              <span className="shrink-0 text-[11px] text-muted-foreground whitespace-nowrap">
                 Último volcado plano:{' '}
                 <strong className="text-foreground">
                   {new Date(estimate.floorplanLastSyncedAt).toLocaleString('es-ES')}

@@ -9,6 +9,7 @@ import {
   PenTool,
   Plus,
   Square,
+  X,
   Zap,
 } from 'lucide-react';
 import { NumericInput } from '../../../components/ui/SmartInputs';
@@ -53,6 +54,7 @@ export function PaletteSidebar({
   nextRoomOffsetIndex,
 }: PaletteSidebarProps) {
   const [activeTab, setActiveTab] = useState<PaletteTab>('rooms');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [roomName, setRoomName] = useState('');
   const [roomType, setRoomType] = useState<RoomType>('salon');
   const [shape, setShape] = useState<RoomShapePreset>('rect');
@@ -107,78 +109,104 @@ export function PaletteSidebar({
 
   const tradeItems = MEP_CATALOG.filter((item) => item.trade === activeTab);
 
+  const handleTabClick = (tab: PaletteTab) => {
+    if (activeTab === tab) {
+      setMobileDrawerOpen((prev) => !prev);
+    } else {
+      setActiveTab(tab);
+      setMobileDrawerOpen(true);
+    }
+  };
+
   return (
-    <aside className="w-72 shrink-0 border-r border-border bg-card flex flex-col h-full overflow-hidden">
-      {/* Selector de pestañas */}
-      <div className="grid grid-cols-5 border-b border-border bg-muted/30 p-1 gap-1">
+    <aside className="w-full md:w-64 lg:w-72 shrink-0 border-b md:border-b-0 md:border-r border-border bg-card flex flex-col md:h-full">
+      {/* Selector de pestañas (cinta horizontal deslizable en móvil, grid 5 cols en tablet/desktop) */}
+      <div className="flex flex-nowrap items-center overflow-x-auto overscroll-x-contain touch-pan-x md:grid md:grid-cols-5 md:overflow-visible border-b border-border bg-muted/30 p-1 gap-1 shrink-0">
         <button
           type="button"
-          onClick={() => setActiveTab('rooms')}
+          onClick={() => handleTabClick('rooms')}
           title="Estancias paramétricas"
-          className={`flex flex-col items-center justify-center py-1.5 px-1 rounded text-[11px] font-medium transition-colors ${
+          className={`shrink-0 flex md:flex-col items-center justify-center gap-1 md:gap-0 py-1.5 px-2.5 md:px-1 rounded text-[11px] font-medium transition-colors ${
             activeTab === 'rooms'
               ? 'bg-primary text-primary-foreground shadow-sm'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
           }`}
         >
-          <Square className="w-3.5 h-3.5 mb-0.5" />
-          Estanc.
+          <Square className="w-3.5 h-3.5 md:mb-0.5 shrink-0" />
+          <span>Estanc.</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('openings')}
+          onClick={() => handleTabClick('openings')}
           title="Puertas, ventanas y pilares"
-          className={`flex flex-col items-center justify-center py-1.5 px-1 rounded text-[11px] font-medium transition-colors ${
+          className={`shrink-0 flex md:flex-col items-center justify-center gap-1 md:gap-0 py-1.5 px-2.5 md:px-1 rounded text-[11px] font-medium transition-colors ${
             activeTab === 'openings'
               ? 'bg-primary text-primary-foreground shadow-sm'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
           }`}
         >
-          <DoorOpen className="w-3.5 h-3.5 mb-0.5" />
-          Huecos
+          <DoorOpen className="w-3.5 h-3.5 md:mb-0.5 shrink-0" />
+          <span>Huecos</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('electricidad')}
+          onClick={() => handleTabClick('electricidad')}
           title="Electricidad"
-          className={`flex flex-col items-center justify-center py-1.5 px-1 rounded text-[11px] font-medium transition-colors ${
+          className={`shrink-0 flex md:flex-col items-center justify-center gap-1 md:gap-0 py-1.5 px-2.5 md:px-1 rounded text-[11px] font-medium transition-colors ${
             activeTab === 'electricidad'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
           }`}
         >
-          <Zap className="w-3.5 h-3.5 mb-0.5" />
-          Elec.
+          <Zap className="w-3.5 h-3.5 md:mb-0.5 shrink-0" />
+          <span>Elec.</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('fontaneria')}
+          onClick={() => handleTabClick('fontaneria')}
           title="Fontanería"
-          className={`flex flex-col items-center justify-center py-1.5 px-1 rounded text-[11px] font-medium transition-colors ${
+          className={`shrink-0 flex md:flex-col items-center justify-center gap-1 md:gap-0 py-1.5 px-2.5 md:px-1 rounded text-[11px] font-medium transition-colors ${
             activeTab === 'fontaneria'
               ? 'bg-cyan-600 text-white shadow-sm'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
           }`}
         >
-          <Droplets className="w-3.5 h-3.5 mb-0.5" />
-          Font.
+          <Droplets className="w-3.5 h-3.5 md:mb-0.5 shrink-0" />
+          <span>Font.</span>
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('climatizacion')}
+          onClick={() => handleTabClick('climatizacion')}
           title="Climatización"
-          className={`flex flex-col items-center justify-center py-1.5 px-1 rounded text-[11px] font-medium transition-colors ${
+          className={`shrink-0 flex md:flex-col items-center justify-center gap-1 md:gap-0 py-1.5 px-2.5 md:px-1 rounded text-[11px] font-medium transition-colors ${
             activeTab === 'climatizacion'
               ? 'bg-orange-600 text-white shadow-sm'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
           }`}
         >
-          <Flame className="w-3.5 h-3.5 mb-0.5" />
-          Clima
+          <Flame className="w-3.5 h-3.5 md:mb-0.5 shrink-0" />
+          <span>Clima</span>
         </button>
+        {mobileDrawerOpen && (
+          <button
+            type="button"
+            onClick={() => setMobileDrawerOpen(false)}
+            aria-label="Cerrar paleta"
+            className="md:hidden shrink-0 ml-auto p-1.5 rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
-      {/* Contenido de la pestaña */}
+      {/* Contenido de la pestaña + Capas (colapsable en móvil, siempre visible en md+) */}
+      <div
+        className={
+          mobileDrawerOpen
+            ? 'flex flex-col max-h-[42dvh] md:max-h-none md:flex-1 md:min-h-0 overflow-hidden'
+            : 'hidden md:flex md:flex-col md:flex-1 md:min-h-0 overflow-hidden'
+        }
+      >
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {activeTab === 'rooms' && (
           <div className="space-y-3">
@@ -514,6 +542,7 @@ export function PaletteSidebar({
             );
           })}
         </div>
+      </div>
       </div>
     </aside>
   );

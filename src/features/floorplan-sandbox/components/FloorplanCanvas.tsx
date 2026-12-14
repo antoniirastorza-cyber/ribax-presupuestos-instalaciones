@@ -488,14 +488,14 @@ export function FloorplanCanvas({
     rooms.length === 0 && !underlay && toolMode.kind !== 'draw-room';
 
   return (
-    <div className="flex flex-col flex-1 h-full min-w-0 overflow-hidden bg-background select-none">
-      {/* ── BARRA SUPERIOR INTEGRADA: MODO Y ESCALA DE IMÁN (SIN SOLAPAMIENTOS) ── */}
-      <div className="shrink-0 z-20 border-b border-border bg-card px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1">
+    <div className="flex flex-col flex-1 h-full min-w-0 bg-background select-none">
+      {/* ── BARRA SUPERIOR INTEGRADA: MODO Y ESCALA DE IMÁN (CINTA DESLIZABLE EN MÓVIL) ── */}
+      <div className="shrink-0 z-20 border-b border-border bg-card px-2.5 py-1.5 flex flex-nowrap items-center justify-between gap-2 overflow-x-auto overscroll-x-contain touch-pan-x">
+        <div className="flex flex-nowrap items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => onChangeToolMode({ kind: 'select' })}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
+            className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
               toolMode.kind === 'select'
                 ? 'bg-primary text-primary-foreground'
                 : 'text-foreground hover:bg-muted'
@@ -507,7 +507,7 @@ export function FloorplanCanvas({
           <button
             type="button"
             onClick={() => onChangeToolMode({ kind: 'pan' })}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
+            className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
               toolMode.kind === 'pan'
                 ? 'bg-primary text-primary-foreground'
                 : 'text-foreground hover:bg-muted'
@@ -518,7 +518,7 @@ export function FloorplanCanvas({
           </button>
         </div>
 
-        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <label className="shrink-0 flex items-center gap-1.5 text-xs text-muted-foreground">
           <span className="font-medium text-foreground">Imán:</span>
           <select
             aria-label="Escala de imán"
